@@ -74,7 +74,7 @@
   - `is_active` (BOOLEAN, not null, DEFAULT true) — флаг доступности категории на витрине
 - **Таблица `catalog.products` (карточки товаров):**
   - `id` (PK, UUID, DEFAULT `gen_random_uuid()`)
-  - `seller_id` (FK, UUID, not null) — логическая связь с `auth.seller_profiles(id)`
+  - `seller_id` (UUID, not null) — логическая связь с аккаунтом `auth.users(id)`, совпадает с `sub` JWT; межсервисного FK нет
   - `category_id` (FK, UUID, not null) — ссылка на `catalog.categories(id)`
   - `title` (VARCHAR(255), not null) — наименование товара
   - `description` (TEXT) — подробное описание характеристик
@@ -90,7 +90,7 @@
 ### Ключевые инварианты схемы `catalog`:
 - **Иерархия категорий:** Поддерживает древовидную вложенность любой глубины. Корневые табы витрины имеют `parent_id IS NULL`. При удалении категории все дочерние подкатегории удаляются каскадно (`ON DELETE CASCADE`).
 - **Связь товаров с категорией:** Каждый товар строго привязан к категории через `category_id` (FK). Исключается появление дублирующих и неструктурированных строковых названий категорий от продавцов.
-- **Владелец товара:** Поле `seller_id` ссылается на профиль мерчанта из `auth.seller_profiles`. Только владелец товара имеет право редактировать или переводить его в архив.
+- **Владелец товара:** Поле `seller_id` хранит UUID аккаунта продавца из `auth.users`, совпадающий с `sub` JWT. Для будущих методов редактирования проверяется владелец товара или роль ADMIN.
 - **Полнотекстовый и нечёткий поиск:** Поиск, фильтрация, сортировка и пагинация витрины (`US-2.2`) выполняются через **Elasticsearch** (индекс `products`, анализатор `russian` + `fuzziness: AUTO` по `title^3` и `description`). PostgreSQL остаётся источником истины (Source of Truth) для транзакций, изображений и карточек; в таблице `catalog.products` также сохранены `search_vector` (`GIN`) и `pg_trgm`.
 - **Поисковый индекс `products` в Elasticsearch:** Хранит денормализованные поля (`productId`, `sellerId`, `categoryId`, `categorySlug`, `categoryActive`, `status`, `title`, `description`, `price`, `createdAt`) и синхронизируется с PostgreSQL.
 - **Видимость на витрине:** Товар доступен для поиска и оформления заказа только при совпадении условий: `products.status = 'ACTIVE'` и активной ветке категорий (`categories.is_active = true`, в индексе ES отражено флагом `categoryActive = true`).

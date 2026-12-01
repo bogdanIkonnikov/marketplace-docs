@@ -1,0 +1,344 @@
+openapi: 3.1.0
+info:
+  title: Marketplace Media API
+  description: US-3.1. JSON → Presigned PUT → confirm. JPEG/PNG/WEBP, 10 MiB, TTL 15 минут. Создание товаров относится к US-3.3.
+  version: 1.0.0
+servers:
+- url: /
+  description: Текущий origin, порт Media по умолчанию 8082
+tags:
+- name: Media
+  description: Изображения товаров US-3.1
+paths:
+  /api/v1/media/{mediaId}/confirm:
+    post:
+      tags:
+      - Media
+      summary: Проверить объект в MinIO и подтвердить загрузку
+      operationId: confirmMediaUpload
+      parameters:
+      - name: mediaId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: CONFIRMED; повторное подтверждение возвращает тот же результат
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfirmResponse'
+        '401':
+          description: Нужен access JWT
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '403':
+          description: Только автор или ADMIN
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '404':
+          description: Метаданные или объект в MinIO не найдены
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '413':
+          description: Объект больше 10 MiB
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '415':
+          description: Тип или сигнатура файла не соответствуют изображению
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '400':
+          description: Некорректный JSON, UUID или параметры файла
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '503':
+          description: Зависимость Media недоступна
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+      security:
+      - bearerAuth: []
+  /api/v1/media/upload:
+    post:
+      tags:
+      - Media
+      summary: Получить ссылку PUT на 15 минут
+      operationId: initiateMediaUpload
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UploadRequest'
+        required: true
+      responses:
+        '200':
+          description: Создан PENDING файл и ссылка загрузки
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadResponse'
+        '401':
+          description: Нужен access JWT
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '403':
+          description: Нужна роль SELLER или ADMIN
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '413':
+          description: Файл больше 10 MiB
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '415':
+          description: Разрешены JPEG, PNG, WEBP
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '400':
+          description: Некорректный JSON, UUID или параметры файла
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '503':
+          description: Зависимость Media недоступна
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+      security:
+      - bearerAuth: []
+  /api/v1/media/{mediaId}:
+    get:
+      tags:
+      - Media
+      summary: Получить публичные метаданные изображения
+      operationId: getMedia
+      parameters:
+      - name: mediaId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Метаданные без автора и ключа хранилища
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaResponse'
+        '404':
+          description: Изображение не найдено
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '400':
+          description: Некорректный JSON, UUID или параметры файла
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '503':
+          description: Зависимость Media недоступна
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+    delete:
+      tags:
+      - Media
+      summary: Удалить неиспользуемое изображение
+      operationId: deleteMedia
+      parameters:
+      - name: mediaId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: Метаданные и файл удалены
+        '401':
+          description: Нужен access JWT
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '403':
+          description: Только автор или ADMIN
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '404':
+          description: Изображение не найдено
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '409':
+          description: Изображение используется хотя бы одним товаром
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '400':
+          description: Некорректный JSON, UUID или параметры файла
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+        '503':
+          description: Зависимость Media недоступна
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+      security:
+      - bearerAuth: []
+components:
+  schemas:
+    ProblemResponse:
+      type: object
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+          format: int32
+        detail:
+          type: string
+        instance:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+      required:
+      - detail
+      - instance
+      - status
+      - timestamp
+      - title
+      - type
+    ConfirmResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        publicUrl:
+          type: string
+        status:
+          type: string
+          enum:
+          - PENDING
+          - CONFIRMED
+      required:
+      - id
+      - publicUrl
+      - status
+    UploadRequest:
+      type: object
+      properties:
+        fileName:
+          type: string
+          description: Имя файла без пути
+          example: photo.webp
+          maxLength: 255
+          minLength: 0
+        contentType:
+          type: string
+          enum:
+          - image/jpeg
+          - image/png
+          - image/webp
+          minLength: 1
+        sizeBytes:
+          type: integer
+          format: int64
+          description: Точный размер файла, не более 10 MiB
+          exclusiveMinimum: 0
+          maximum: 10485760
+          minimum: 1
+      required:
+      - contentType
+      - fileName
+      - sizeBytes
+    UploadResponse:
+      type: object
+      properties:
+        mediaId:
+          type: string
+          format: uuid
+        uploadUrl:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+      required:
+      - expiresAt
+      - mediaId
+      - uploadUrl
+    MediaResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        fileName:
+          type: string
+        contentType:
+          type: string
+        sizeBytes:
+          type: integer
+          format: int64
+        publicUrl:
+          type:
+          - string
+          - 'null'
+          description: null до подтверждения загрузки
+        status:
+          type: string
+          enum:
+          - PENDING
+          - CONFIRMED
+      required:
+      - contentType
+      - fileName
+      - id
+      - publicUrl
+      - sizeBytes
+      - status
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
