@@ -1,0 +1,1485 @@
+openapi: 3.1.0
+info:
+  title: Т-Маркет — Commerce Service
+  version: 1.0.0
+  description: |
+    Целевой контракт MVP для Commerce Service (раздел 5 REST-спецификации:
+    корзина US-4.1, бонусный кошелёк US-5.1–5.2, чекаут US-5.3, управление заказами US-6.1–6.3).
+
+    Все суммы в бонусах передаются целыми числами (`int64`, в БД `BIGINT`).
+    Идентификаторы — UUID, даты и время — строки ISO 8601 (`date-time`),
+    поля JSON — в `camelCase`.
+
+    Аутентификация выполняется по короткоживущему access JWT от Auth Service
+    в заголовке `Authorization: Bearer <accessToken>` (`sub` — UUID аккаунта из `auth.users`,
+    `role` — `ROLE_BUYER`, `ROLE_SELLER` или `ROLE_ADMIN`).
+
+    Мутирующие финансовые операции (`POST /api/v1/orders/checkout`,
+    `POST /api/v1/wallet/top-up` и `POST /api/v1/admin/wallets/{userId}/top-up`)
+    требуют обязательный заголовок `Idempotency-Key` в формате UUID.
+
+    Покупатель может самостоятельно пополнить кошелёк через
+    `POST /api/v1/wallet/top-up` (Fake SBP); в журнале создаётся операция `SELF_TOPUP`.
+    Максимальная сумма одного пополнения (как для покупателя, так и для админа) — 50 000 бонусов.
+
+    Ошибки возвращаются в формате RFC 7807 / RFC 9457 с `Content-Type: application/problem+json`.
+    Для ошибок валидации полей (`422 Unprocessable Entity`) возвращается `ValidationProblemResponse`
+    с объектом `details: Record<string, string>`.
+
+    Внутренние межсервисные маршруты (например, `GET /internal/orders/has-product/{productId}`
+    для Catalog Service с заголовком `X-Internal-Token`) не публикуются во внешний контур
+    и не включены в этот публичный OpenAPI.
+servers:
+  - url: /
+    description: Текущий origin. Порт Commerce Service по умолчанию 8084.
+tags:
+  - name: Cart
+    description: "US-4.1: Корзина покупателя (только ROLE_BUYER)"
+  - name: Wallet
+    description: "US-5.1, US-5.2: Бонусный кошелёк и история операций"
+  - name: Orders
+    description: "US-5.3, US-6.1, US-6.2: Чекаут, история и отмена заказов покупателя"
+  - name: Seller Orders
+    description: "US-6.3: Управление заказами магазина (ROLE_SELLER)"
+  - name: Admin Orders
+    description: "US-6.3: Просмотр и управление всеми заказами (ROLE_ADMIN)"
+
+paths:
+  /api/v1/cart:
+    get:
+      tags: [Cart]
+      operationId: getCart
+      summary: Получить корзину покупателя
+      description: |
+        Возвращает текущие позиции корзины покупателя (`buyerId = sub` из access JWT),
+        обогащённые актуальными данными из Catalog Service (цена, название, статус товара,
+        магазин продавца). Недоступные позиции (`HIDDEN`, `ARCHIVED`, удалённые или
+        принадлежащие самому пользователю) помечаются флагом `available: false`
+        и не включаются в `totalAmount`.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Текущее состояние корзины.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CartResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+    delete:
+      tags: [Cart]
+      operationId: clearCart
+      summary: Полностью очистить корзину покупателя
+      description: Удаляет все позиции из корзины текущего покупателя. Идемпотентна для пустой корзины.
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Корзина очищена. Тело ответа отсутствует.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/cart/items:
+    post:
+      tags: [Cart]
+      operationId: addCartItem
+      summary: Добавить товар в корзину
+      description: |
+        Доступно только аккаунтам с ролью `ROLE_BUYER`. Проверяет в Catalog Service,
+        что товар существует и имеет статус `ACTIVE`, а также проверяет запрет
+        самопокупки (`sellerId != currentUserId`). При повторном добавлении того же
+        товара увеличивает количество существующей позиции.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddCartItemRequest'
+            example:
+              productId: 00000000-0000-0000-0000-000000000101
+              quantity: 2
+      responses:
+        '201':
+          description: Позиция добавлена или количество увеличено; возвращается обновлённая корзина.
+          headers:
+            Location:
+              description: URI корзины или добавленной позиции.
+              schema:
+                type: string
+              example: /api/v1/cart
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CartResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: Товар не в статусе ACTIVE, невалидное количество или попытка самопокупки.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ValidationProblemResponse'
+              example:
+                type: ValidationError
+                title: Unprocessable Entity
+                status: 422
+                details:
+                  productId: Товар недоступен для покупки
+                instance: /api/v1/cart/items
+                timestamp: '2026-11-15T12:00:00Z'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/cart/items/{productId}:
+    patch:
+      tags: [Cart]
+      operationId: updateCartItemQuantity
+      summary: Изменить количество товара в корзине
+      description: |
+        Устанавливает новое количество товара в корзине. Если `quantity == 0`,
+        позиция удаляется из корзины (US-4.1 AC 6).
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCartItemRequest'
+            example:
+              quantity: 3
+      responses:
+        '200':
+          description: Количество обновлено (или позиция удалена при `quantity == 0`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CartResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/FieldValidation'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+    delete:
+      tags: [Cart]
+      operationId: removeCartItem
+      summary: Удалить позицию из корзины
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      responses:
+        '204':
+          description: Позиция удалена. Тело ответа отсутствует.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/wallet:
+    get:
+      tags: [Wallet]
+      operationId: getWallet
+      summary: Получить текущий баланс бонусов покупателя
+      description: |
+        Возвращает баланс бонусного кошелька авторизованного покупателя (`buyerId = sub`).
+        При первом обращении кошелёк инициализируется с балансом `0` (или возвращается `0`).
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Текущий баланс бонусного счёта.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/wallet/transactions:
+    get:
+      tags: [Wallet]
+      operationId: listWalletTransactions
+      summary: Получить историю операций по бонусному счёту
+      description: |
+        Возвращает журнал бонусных транзакций текущего покупателя с пагинацией
+        (`createdAt DESC, id ASC`). Неизвестные или дублирующиеся параметры возвращают `400`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+        - name: f[operationType]
+          in: query
+          description: "Фильтр по типу операции через запятую (`SELF_TOPUP,ADMIN_TOPUP,ORDER_PAYMENT,ORDER_REFUND`)"
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Страница истории бонусных операций.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BonusTransactionPageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/wallet/top-up:
+    post:
+      tags: [Wallet]
+      operationId: topUpOwnWallet
+      summary: Пополнить свой баланс (Fake SBP)
+      description: |
+        Доступно только аккаунтам с ролью `ROLE_BUYER`. Мгновенно зачисляет сумму
+        (от 1 до 50 000 бонусов) на бонусный баланс текущего покупателя (`buyerId = sub`)
+        и создаёт запись в `bonus_transactions` с типом `SELF_TOPUP` (`adminUserId = null`,
+        `orderId = null`). Пока поддерживается только способ `FAKE_SBP`.
+        Заголовок `Idempotency-Key` обязателен: повторный запрос с тем же ключом
+        возвращает сохранённый результат без повторного начисления.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SelfTopUpWalletRequest'
+            example:
+              amount: 1000
+              method: FAKE_SBP
+      responses:
+        '200':
+          description: Баланс пополнен (или возвращён кэшированный идемпотентный ответ).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletTopUpResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/FieldValidation'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/admin/wallets/{userId}/top-up:
+    post:
+      tags: [Wallet]
+      operationId: topUpWallet
+      summary: Начислить бонусы покупателю (Admin)
+      description: |
+        Доступно только аккаунтам с ролью `ROLE_ADMIN`.
+        Атомарно обновляет баланс покупателя (сумма от 1 до 50 000 бонусов) и создаёт запись
+        в `bonus_transactions` с типом `ADMIN_TOPUP`, сохраняя `adminUserId = sub` и `reason`.
+        Заголовок `Idempotency-Key` обязателен: повторный запрос с тем же ключом
+        возвращает сохранённый результат без повторного начисления (R-05).
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          description: UUID аккаунта покупателя (`auth.users.id`)
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TopUpWalletRequest'
+            example:
+              amount: 5000
+              reason: Приветственное начисление бонусов
+      responses:
+        '200':
+          description: Бонусы успешно начислены (или возвращён кэшированный идемпотентный ответ).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletTopUpResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/FieldValidation'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/orders/checkout:
+    post:
+      tags: [Orders]
+      operationId: checkoutOrders
+      summary: Оформить заказ из корзины
+      description: |
+        Атомарная транзакция оформления заказа из корзины покупателя (`ROLE_BUYER`):
+        1. Проверка заголовка `Idempotency-Key` (при повторе с тем же ключом возвращается
+           ранее сохранённый ответ без повторного списания, R-01).
+        2. Проверка, что корзина не пуста (R-08).
+        3. Сверка товаров с Catalog Service (`POST /internal/products/validate-batch`):
+           все позиции в статусе `ACTIVE`, отсутствие самопокупки (R-03), актуальность цен (R-02).
+        4. Блокировка строки кошелька (`SELECT ... FOR UPDATE`), проверка `balance >= totalAmount`.
+        5. Сплитование корзины по уникальным `sellerId` на N независимых заказов в статусе `PAID`
+           со снимками `titleSnapshot`, `priceSnapshot`, `imageMediaIdSnapshot` и `sellerNameSnapshot`.
+        6. Списание бонусов, запись `ORDER_PAYMENT` в `bonus_transactions` на каждый созданный
+           заказ (`orderId` = id заказа, `amount` = `-order.totalAmount`) и очистка корзины.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: false
+        description: |
+          Опциональные параметры подтверждения суммы чекаута (для защиты от скрытого
+          изменения цены между просмотром корзины и оплатой, R-02).
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckoutRequest'
+            example:
+              expectedTotalAmount: 3500
+      responses:
+        '201':
+          description: Заказы созданы и оплачены бонусами.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckoutResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: |
+            Конфликт состояния: изменились цены (`expectedTotalAmount` не совпадает с актуальной суммой),
+            товар скрыт/архивирован/удалён, либо `Idempotency-Key` использован повторно с другими данными.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+              example:
+                type: about:blank
+                title: Conflict
+                status: 409
+                detail: Актуальная стоимость корзины изменилась перед оплатой
+                instance: /api/v1/orders/checkout
+                timestamp: '2026-11-15T12:05:00Z'
+        '422':
+          description: Недостаточно бонусов на балансе, корзина пуста или обнаружена самопокупка.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemResponse'
+              example:
+                type: about:blank
+                title: Unprocessable Entity
+                status: 422
+                detail: Недостаточно бонусов на счёте
+                instance: /api/v1/orders/checkout
+                timestamp: '2026-11-15T12:05:00Z'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/orders:
+    get:
+      tags: [Orders]
+      operationId: listBuyerOrders
+      summary: Получить историю своих заказов
+      description: |
+        Возвращает заказы текущего покупателя (`buyerId = sub`). Поддерживает поиск
+        по номеру заказа (`orderNumber`) и названию товара (`titleSnapshot`), фильтрацию
+        по статусу, сортировку и пагинацию. Некорректные параметры возвращают `400`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: q
+          in: query
+          description: Поиск по номеру заказа или названию товара в снимке позиций.
+          schema:
+            type: string
+        - $ref: '#/components/parameters/OrderStatusFilterQuery'
+        - name: sort
+          in: query
+          description: "Поле и направление сортировки (`createdAt,desc`, `createdAt,asc`, `totalAmount,desc`, `totalAmount,asc`)."
+          schema:
+            type: string
+            enum:
+              - createdAt,desc
+              - createdAt,asc
+              - totalAmount,desc
+              - totalAmount,asc
+            default: createdAt,desc
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+      responses:
+        '200':
+          description: Страница заказов покупателя.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderPageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/orders/{id}:
+    get:
+      tags: [Orders]
+      operationId: getBuyerOrder
+      summary: Получить детали своего заказа
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+      responses:
+        '200':
+          description: Детальная карточка заказа со снимками позиций.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/orders/{id}/cancel:
+    post:
+      tags: [Orders]
+      operationId: cancelBuyerOrder
+      summary: Отменить свой заказ и вернуть бонусы
+      description: |
+        Отменяет заказ покупателя в статусе `PAID` или `IN_PROGRESS` (US-6.2).
+        Атомарно переводит статус в `CANCELLED` и начисляет возврат `ORDER_REFUND`
+        на сумму именно этого заказа (`totalAmount`). Отмена одного заказа не затрагивает
+        другие заказы из того же чекаута. Повторная отмена или отмена `COMPLETED`
+        возвращает `409 Conflict` без повторного начисления бонусов.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+      responses:
+        '200':
+          description: Заказ отменён, бонусы возвращены на кошелёк покупателя.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/seller/orders:
+    get:
+      tags: [Seller Orders]
+      operationId: listSellerOrders
+      summary: Получить список заказов своего магазина
+      description: |
+        Доступно только аккаунтам с ролью `ROLE_SELLER`. Возвращает заказы,
+        где `sellerId = sub` из access JWT.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderStatusFilterQuery'
+        - name: sort
+          in: query
+          description: "Сортировка (`createdAt,desc` или `createdAt,asc`)."
+          schema:
+            type: string
+            enum:
+              - createdAt,desc
+              - createdAt,asc
+            default: createdAt,desc
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+      responses:
+        '200':
+          description: Страница заказов магазина продавца.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderPageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/seller/orders/stats:
+    get:
+      tags: [Seller Orders]
+      operationId: getSellerOrderStats
+      summary: Получить статистику заказов своего магазина
+      description: |
+        Доступно только аккаунтам с ролью `ROLE_SELLER`. Возвращает количество
+        завершённых заказов (`COMPLETED`), сумму заработка по ним и количество
+        активных заказов (`PAID` + `IN_PROGRESS`).
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Статистика заказов продавца.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SellerOrderStatsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/seller/orders/{id}:
+    get:
+      tags: [Seller Orders]
+      operationId: getSellerOrder
+      summary: Получить детали заказа своего магазина
+      description: |
+        Доступно только владельцу заказа (`sellerId = sub`, роль `ROLE_SELLER`).
+        Возвращает детальную карточку заказа со снимками позиций.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+      responses:
+        '200':
+          description: Детальная карточка заказа магазина продавца.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/seller/orders/{id}/status:
+    patch:
+      tags: [Seller Orders]
+      operationId: updateSellerOrderStatus
+      summary: Изменить статус заказа своего магазина
+      description: |
+        Доступно только владельцу заказа (`sellerId = sub`, роль `ROLE_SELLER`).
+        Разрешённые переходы: `PAID → IN_PROGRESS` и `IN_PROGRESS → COMPLETED`.
+        Попытка изменить чужой заказ возвращает `403`, недопустимый переход
+        или переход из терминальных статусов `COMPLETED`/`CANCELLED` — `409 Conflict`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateOrderStatusRequest'
+            example:
+              status: IN_PROGRESS
+      responses:
+        '200':
+          description: Статус заказа обновлён.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/admin/orders:
+    get:
+      tags: [Admin Orders]
+      operationId: listAdminOrders
+      summary: Получить список всех заказов маркетплейса (Admin)
+      description: |
+        Доступно только аккаунтам с ролью `ROLE_ADMIN`. Поддерживает фильтрацию
+        по продавцу, покупателю, диапазону дат и статусу.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: f[sellerId]
+          in: query
+          description: Фильтр по UUID продавца (несколько значений через запятую).
+          schema:
+            type: string
+        - name: f[buyerId]
+          in: query
+          description: Фильтр по UUID покупателя (несколько значений через запятую).
+          schema:
+            type: string
+        - $ref: '#/components/parameters/OrderStatusFilterQuery'
+        - name: f[createdAt]
+          in: query
+          description: "Диапазон дат создания в формате `<from>,<to>` (ISO 8601)."
+          schema:
+            type: string
+          example: 2026-11-01T00:00:00Z,2026-11-30T23:59:59Z
+        - name: sort
+          in: query
+          description: "Поле и направление сортировки (`createdAt,desc`, `createdAt,asc`, `totalAmount,desc`, `totalAmount,asc`)."
+          schema:
+            type: string
+            enum:
+              - createdAt,desc
+              - createdAt,asc
+              - totalAmount,desc
+              - totalAmount,asc
+            default: createdAt,desc
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+      responses:
+        '200':
+          description: Страница всех заказов маркетплейса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderPageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/admin/orders/{id}:
+    get:
+      tags: [Admin Orders]
+      operationId: getAdminOrder
+      summary: Получить детали любого заказа (Admin)
+      description: Доступно только аккаунтам с ролью `ROLE_ADMIN`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+      responses:
+        '200':
+          description: Детальная карточка заказа со снимками позиций.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/admin/orders/{id}/status:
+    patch:
+      tags: [Admin Orders]
+      operationId: updateAdminOrderStatus
+      summary: Изменить статус любого заказа (Admin)
+      description: |
+        Доступно только аккаунтам с ролью `ROLE_ADMIN`.
+        Поддерживает переходы `PAID → IN_PROGRESS` и `IN_PROGRESS → COMPLETED`
+        (терминальные статусы `COMPLETED` и `CANCELLED` изменению не подлежат — `409 Conflict`).
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateOrderStatusRequest'
+            example:
+              status: COMPLETED
+      responses:
+        '200':
+          description: Статус заказа обновлён.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Короткоживущий access JWT от Auth Service.
+
+  parameters:
+    ProductIdPath:
+      name: productId
+      in: path
+      required: true
+      description: UUID товара в каталоге
+      schema:
+        type: string
+        format: uuid
+    OrderIdPath:
+      name: id
+      in: path
+      required: true
+      description: UUID заказа
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Уникальный ключ идемпотентности операции (UUID v4)
+      schema:
+        type: string
+        format: uuid
+    PageQuery:
+      name: page
+      in: query
+      description: Номер страницы, начиная с 0
+      schema:
+        type: integer
+        format: int32
+        minimum: 0
+        default: 0
+    SizeQuery:
+      name: size
+      in: query
+      description: Размер страницы (от 1 до 100)
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        maximum: 100
+        default: 20
+    OrderStatusFilterQuery:
+      name: f[status]
+      in: query
+      description: "Фильтр по статусу заказа через запятую (`PAID,IN_PROGRESS,COMPLETED,CANCELLED`)"
+      schema:
+        type: string
+
+  schemas:
+    AddCartItemRequest:
+      type: object
+      additionalProperties: false
+      required: [productId, quantity]
+      properties:
+        productId:
+          type: string
+          format: uuid
+          description: UUID товара из каталога
+        quantity:
+          type: integer
+          format: int32
+          minimum: 1
+          description: Количество единиц товара (строго больше 0)
+
+    UpdateCartItemRequest:
+      type: object
+      additionalProperties: false
+      required: [quantity]
+      properties:
+        quantity:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Новое количество. Значение 0 удаляет позицию из корзины.
+
+    CartItemResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - productId
+        - sellerId
+        - companyName
+        - title
+        - price
+        - imageMediaId
+        - quantity
+        - subtotal
+        - productStatus
+        - available
+        - unavailableReason
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        productId:
+          type: string
+          format: uuid
+        sellerId:
+          type: [string, 'null']
+          format: uuid
+          description: UUID аккаунта продавца или null, если товар физически удалён
+        companyName:
+          type: [string, 'null']
+          description: Название магазина продавца
+        title:
+          type: [string, 'null']
+          description: Актуальное название товара (null, если товар удалён из каталога)
+        price:
+          type: [integer, 'null']
+          format: int64
+          minimum: 1
+          description: Актуальная цена за единицу в целых бонусах
+        imageMediaId:
+          type: [string, 'null']
+          format: uuid
+          description: UUID главного изображения товара в Media Service (если есть); URL запрашивается через `GET /api/v1/media/{mediaId}`
+        quantity:
+          type: integer
+          format: int32
+          minimum: 1
+        subtotal:
+          type: [integer, 'null']
+          format: int64
+          minimum: 1
+          description: Стоимость позиции (`price * quantity`) для доступных товаров
+        productStatus:
+          type: string
+          enum: [ACTIVE, HIDDEN, ARCHIVED, DELETED]
+          description: Текущий статус товара в каталоге
+        available:
+          type: boolean
+          description: true, если товар ACTIVE и может быть оплачен при чекауте
+        unavailableReason:
+          type: [string, 'null']
+          description: Пояснение причины недоступности товара (если `available == false`)
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    CartResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - totalAmount
+        - availableItemsCount
+        - unavailableItemsCount
+        - hasUnavailableItems
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CartItemResponse'
+        totalAmount:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Общая стоимость доступных для оформления позиций в бонусах
+        availableItemsCount:
+          type: integer
+          format: int32
+          minimum: 0
+        unavailableItemsCount:
+          type: integer
+          format: int32
+          minimum: 0
+        hasUnavailableItems:
+          type: boolean
+          description: При наличии недоступных позиций чекаут заблокирован до их удаления или восстановления
+
+    WalletResponse:
+      type: object
+      additionalProperties: false
+      required: [buyerId, balance, updatedAt]
+      properties:
+        buyerId:
+          type: string
+          format: uuid
+        balance:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Текущий бонусный баланс в целых единицах
+        updatedAt:
+          type: string
+          format: date-time
+
+    BonusOperationType:
+      type: string
+      enum:
+        - SELF_TOPUP
+        - ADMIN_TOPUP
+        - ORDER_PAYMENT
+        - ORDER_REFUND
+
+    BonusTransactionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - buyerId
+        - amount
+        - operationType
+        - orderId
+        - adminUserId
+        - reason
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        buyerId:
+          type: string
+          format: uuid
+        amount:
+          type: integer
+          format: int64
+          description: Дельта операции (+ для начисления/возврата, - для списания)
+        operationType:
+          $ref: '#/components/schemas/BonusOperationType'
+        orderId:
+          type: [string, 'null']
+          format: uuid
+          description: Связанный заказ (для `ORDER_PAYMENT` / `ORDER_REFUND`)
+        adminUserId:
+          type: [string, 'null']
+          format: uuid
+          description: UUID администратора (для `ADMIN_TOPUP`)
+        reason:
+          type: string
+          description: Причина или описание операции
+        createdAt:
+          type: string
+          format: date-time
+
+    BonusTransactionPageResponse:
+      type: object
+      additionalProperties: false
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/BonusTransactionResponse'
+        page:
+          type: integer
+          format: int32
+          minimum: 0
+        size:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 100
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+
+    SelfTopUpWalletRequest:
+      type: object
+      additionalProperties: false
+      required: [amount, method]
+      properties:
+        amount:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 50000
+          description: Сумма пополнения в целых бонусах (от 1 до 50 000)
+        method:
+          type: string
+          enum:
+            - FAKE_SBP
+          description: Способ пополнения; пока поддерживается только Fake SBP
+
+    TopUpWalletRequest:
+      type: object
+      additionalProperties: false
+      required: [amount, reason]
+      properties:
+        amount:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 50000
+          description: Сумма начисления в целых бонусах (от 1 до 50 000)
+        reason:
+          type: string
+          minLength: 1
+          pattern: '\S'
+          description: Обязательная непустая причина начисления
+
+    WalletTopUpResponse:
+      type: object
+      additionalProperties: false
+      required: [wallet, transaction]
+      properties:
+        wallet:
+          $ref: '#/components/schemas/WalletResponse'
+        transaction:
+          $ref: '#/components/schemas/BonusTransactionResponse'
+
+    CheckoutRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        expectedTotalAmount:
+          type: integer
+          format: int64
+          minimum: 1
+          description: |
+            Ожидаемая покупателем итоговая сумма корзины на момент подтверждения покупки.
+            При расхождении с актуальной ценой каталога сервер вернёт `409 Conflict`.
+
+    CheckoutResponse:
+      type: object
+      additionalProperties: false
+      required: [orders, totalPaid, remainingBalance, transactions]
+      properties:
+        orders:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/OrderResponse'
+          description: Список созданных заказов (по одному на каждого уникального продавца в корзине)
+        totalPaid:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Списанная сумма бонусов
+        remainingBalance:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Остаток бонусного баланса после оплаты
+        transactions:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/OrderPaymentTransaction'
+          description: |
+            Операции `ORDER_PAYMENT` по одной на каждый созданный заказ.
+            По `transactionId` строка списания в истории кошелька связывается с заказом.
+
+    OrderStatus:
+      type: string
+      enum:
+        - PAID
+        - IN_PROGRESS
+        - COMPLETED
+        - CANCELLED
+
+    UpdateOrderStatusRequest:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum:
+            - IN_PROGRESS
+            - COMPLETED
+          description: Целевой статус заказа для обработки продавцом или администратором
+
+    OrderPaymentTransaction:
+      type: object
+      additionalProperties: false
+      required: [orderId, transactionId]
+      properties:
+        orderId:
+          type: string
+          format: uuid
+          description: Идентификатор созданного заказа
+        transactionId:
+          type: string
+          format: uuid
+          description: Идентификатор операции `ORDER_PAYMENT` в журнале бонусов
+
+    SellerOrderStatsResponse:
+      type: object
+      additionalProperties: false
+      required: [completedOrders, earnedAmount, activeOrders]
+      properties:
+        completedOrders:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Количество завершённых заказов (`COMPLETED`)
+        earnedAmount:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Сумма `totalAmount` по завершённым заказам
+        activeOrders:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Количество активных заказов (`PAID` + `IN_PROGRESS`)
+
+    OrderItemResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - productId
+        - titleSnapshot
+        - priceSnapshot
+        - imageMediaIdSnapshot
+        - quantity
+        - subtotal
+      properties:
+        id:
+          type: string
+          format: uuid
+        productId:
+          type: string
+          format: uuid
+        titleSnapshot:
+          type: string
+          description: Снимок названия товара на момент оформления заказа
+        priceSnapshot:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Снимок цены за единицу товара на момент оформления заказа
+        imageMediaIdSnapshot:
+          type: [string, 'null']
+          format: uuid
+          description: Снимок UUID главного изображения товара в Media Service на момент оформления заказа
+        quantity:
+          type: integer
+          format: int32
+          minimum: 1
+        subtotal:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Сумма по позиции (`priceSnapshot * quantity`)
+
+    OrderResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - orderNumber
+        - buyerId
+        - sellerId
+        - sellerNameSnapshot
+        - totalAmount
+        - status
+        - items
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        orderNumber:
+          type: string
+          example: ORD-20261115-0001
+          description: Человекочитаемый уникальный номер заказа
+        buyerId:
+          type: string
+          format: uuid
+        sellerId:
+          type: string
+          format: uuid
+        sellerNameSnapshot:
+          type: [string, 'null']
+          description: Снимок названия магазина продавца на момент оформления заказа
+        totalAmount:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Итоговая сумма заказа в бонусах
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        items:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/OrderItemResponse'
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    OrderPageResponse:
+      type: object
+      additionalProperties: false
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrderResponse'
+        page:
+          type: integer
+          format: int32
+          minimum: 0
+        size:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 100
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+
+    ProblemResponse:
+      type: object
+      description: Ошибка в формате RFC 7807 / RFC 9457 Problem Details
+      required: [type, title, status, detail, instance, timestamp]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+          example: about:blank
+        title:
+          type: string
+          example: Conflict
+        status:
+          type: integer
+          format: int32
+          minimum: 400
+          maximum: 599
+          example: 409
+        detail:
+          type: string
+          example: Недопустимый переход статуса заказа
+        instance:
+          type: string
+          format: uri-reference
+          example: /api/v1/orders/checkout
+        timestamp:
+          type: string
+          format: date-time
+          example: '2026-11-15T12:00:00Z'
+
+    ValidationProblemResponse:
+      allOf:
+        - $ref: '#/components/schemas/ProblemResponse'
+        - type: object
+          required: [details]
+          properties:
+            type:
+              const: ValidationError
+            status:
+              const: 422
+            details:
+              type: object
+              minProperties: 1
+              additionalProperties:
+                type: string
+              description: Сообщения об ошибках по полям (формат `Record<string, string>`)
+
+  responses:
+    BadRequest:
+      description: Некорректный JSON, UUID, параметры фильтрации/сортировки/пагинации или заголовок Idempotency-Key.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemResponse'
+          example:
+            type: about:blank
+            title: Bad Request
+            status: 400
+            detail: Invalid query parameter or request body
+            instance: /api/v1/orders
+            timestamp: '2026-11-15T12:00:00Z'
+    Unauthorized:
+      description: Отсутствует, недействителен или просрочен access JWT.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemResponse'
+          example:
+            type: about:blank
+            title: Unauthorized
+            status: 401
+            detail: Access token required
+            instance: /api/v1/cart
+            timestamp: '2026-11-15T12:00:00Z'
+    Forbidden:
+      description: Недостаточно прав роли или попытка доступа к чужому ресурсу.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemResponse'
+          example:
+            type: about:blank
+            title: Forbidden
+            status: 403
+            detail: Access denied
+            instance: /api/v1/seller/orders
+            timestamp: '2026-11-15T12:00:00Z'
+    NotFound:
+      description: Запрашиваемый ресурс не найден.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemResponse'
+          example:
+            type: about:blank
+            title: Not Found
+            status: 404
+            detail: Resource not found
+            instance: /api/v1/orders/00000000-0000-0000-0000-000000000000
+            timestamp: '2026-11-15T12:00:00Z'
+    Conflict:
+      description: Конфликт бизнес-состояния или повторное использование Idempotency-Key с другими параметрами.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemResponse'
+          example:
+            type: about:blank
+            title: Conflict
+            status: 409
+            detail: Недопустимый переход статуса заказа
+            instance: /api/v1/seller/orders/00000000-0000-0000-0000-000000000000/status
+            timestamp: '2026-11-15T12:00:00Z'
+    FieldValidation:
+      description: Семантическая ошибка валидации полей запроса.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ValidationProblemResponse'
+          example:
+            type: ValidationError
+            title: Unprocessable Entity
+            status: 422
+            detail: Validation failed
+            details:
+              amount: Сумма начисления должна быть от 1 до 50000
+            instance: /api/v1/admin/wallets/00000000-0000-0000-0000-000000000001/top-up
+            timestamp: '2026-11-15T12:00:00Z'
+    ServiceUnavailable:
+      description: База данных или зависимый микросервис временно недоступны.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemResponse'
+          example:
+            type: about:blank
+            title: Service Unavailable
+            status: 503
+            detail: Commerce dependency is temporarily unavailable
+            instance: /api/v1/cart
+            timestamp: '2026-11-15T12:00:00Z'
