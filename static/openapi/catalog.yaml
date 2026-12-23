@@ -1,0 +1,2158 @@
+openapi: 3.1.2
+info:
+  title: Т-Маркет — Catalog Service
+  version: 1.1.0
+  description: |
+    Контракт Catalog Service (актуальный каталог + все 7 задач текущего спринта,
+    MAR-113 исключена):
+    - MAR-98 (max): слайдер товара поддерживает изображения и короткие видео (media),
+      с типом медиафайла, постером видео и imgproxy-вариантами.
+    - MAR-100 (max): отзывы с рейтингом 1..5, ограниченным Markdown-текстом и вложениями
+      (до 2 изображений и/или 1 короткого видео), агрегаты ratingAvg/reviewsCount,
+      сортировка по рейтингу в каталоге и у продавца, скрытие/удаление отзывов админом
+      и запрет оставлять отзывы (ограничение REVIEWS из Auth Service).
+    - MAR-101: очередь модерации (товары и отзывы). Единый тред замечаний на сущность:
+      продавец исправляет замечания и отправляет на повторную модерацию в ту же заявку,
+      админ видит изменения там же без открытия новой.
+    - MAR-102: блокировка товаров (статус BLOCKED, отличный от HIDDEN) + система жалоб
+      (reports) на товары и отзывы с действиями админа (отклонить / скрыть / заблокировать /
+      удалить / забанить автора через Auth Service).
+    - MAR-105: лёгкий эндпоинт поисковых подсказок /suggest (с полуслова и с опечатками).
+    - MAR-106: избранное (добавление, список, удаление, быстрый список ids) и счётчик
+      favoritesCount в кабинете продавца.
+servers:
+  - url: /
+    description: API на текущем origin. Порт Catalog Service по умолчанию 8082.
+tags:
+  - name: Categories
+    description: Публичные категории витрины
+  - name: Sellers
+    description: Публичные страницы и поиск продавцов
+  - name: Products
+    description: Публичный поиск, подсказки и карточки товаров
+  - name: Managed products
+    description: Управление товарами продавца и админа
+  - name: Favorites
+    description: Избранные товары покупателя (MAR-106)
+  - name: Reviews
+    description: Отзывы и рейтинг товаров (MAR-100 max)
+  - name: Moderation
+    description: Очередь и единый тред модерации товаров/отзывов (MAR-101)
+  - name: Reports
+    description: Жалобы пользователей и обработка в админ-панели (MAR-102)
+
+paths:
+  /api/v1/catalog/categories:
+    get:
+      tags: [Categories]
+      operationId: listCatalogCategories
+      summary: Получить категории витрины
+      description: Категория и все её предки должны быть активны. Порядок — sortOrder, name, id.
+      parameters:
+        - name: tree
+          in: query
+          schema:
+            type: boolean
+            default: true
+        - name: parentId
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Дерево или плоский список категорий.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/CategoryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/catalog/sellers:
+    get:
+      tags: [Sellers]
+      operationId: listCatalogSellers
+      summary: Найти публичных продавцов по названию магазина
+      description: Возвращает активных (незабаненных) продавцов по подстроке companyName без раскрытия email.
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+      responses:
+        '200':
+          description: Страница продавцов.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicSellerPageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/catalog/sellers/{sellerId}:
+    get:
+      tags: [Sellers]
+      operationId: getCatalogSeller
+      summary: Получить публичные данные магазина продавца
+      parameters:
+        - name: sellerId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Профиль магазина.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicSellerResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/catalog/sellers/{sellerId}/products:
+    get:
+      tags: [Sellers]
+      operationId: listSellerCatalogProducts
+      summary: Получить товары конкретного продавца с фильтрацией и сортировкой
+      parameters:
+        - name: sellerId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: q
+          in: query
+          schema:
+            type: string
+        - name: f[price]
+          in: query
+          schema:
+            type: string
+        - name: f[category]
+          in: query
+          schema:
+            type: string
+        - name: f[categoryId]
+          in: query
+          schema:
+            type: string
+        - name: f[category]!
+          in: query
+          schema:
+            type: string
+        - name: f[categoryId]!
+          in: query
+          schema:
+            type: string
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum:
+              - price,asc
+              - price,desc
+              - createdAt,asc
+              - createdAt,desc
+              - rating,desc
+              - rating,asc
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+      responses:
+        '200':
+          description: Страница товаров продавца.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductPageResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/admin/sellers:
+    get:
+      tags: [Managed products]
+      operationId: searchAdminSellers
+      summary: Поиск продавца для создания товара администратором
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+      responses:
+        '200':
+          description: Страница продавцов (включая email).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SellerOptionPageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/catalog/products:
+    get:
+      tags: [Products]
+      operationId: listCatalogProducts
+      summary: Найти товары публичной витрины
+      description: |
+        Возвращает только ACTIVE товары в активной ветке категорий и от незабаненных продавцов.
+        Разные фильтры объединяются через AND, значения одного фильтра через OR.
+        Для отрицания имя фильтра заканчивается на ! (например, f[sellerId]!).
+        В 1.1.0 добавлена сортировка по рейтингу (rating,desc / rating,asc — MAR-100).
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+        - name: f[price]
+          in: query
+          example: 100,5000
+          schema:
+            type: string
+        - name: f[category]
+          in: query
+          schema:
+            type: string
+        - name: f[categoryId]
+          in: query
+          schema:
+            type: string
+        - name: f[sellerId]
+          in: query
+          schema:
+            type: string
+        - name: f[category]!
+          in: query
+          schema:
+            type: string
+        - name: f[categoryId]!
+          in: query
+          schema:
+            type: string
+        - name: f[sellerId]!
+          in: query
+          schema:
+            type: string
+        - name: sort
+          in: query
+          description: Без sort с q — релевантность, без q — createdAt,desc.
+          schema:
+            type: string
+            enum:
+              - price,asc
+              - price,desc
+              - createdAt,asc
+              - createdAt,desc
+              - rating,desc
+              - rating,asc
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+      responses:
+        '200':
+          description: Страница товаров.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductPageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/catalog/products/suggest:
+    get:
+      tags: [Products]
+      operationId: suggestCatalogProducts
+      summary: Подсказки при вводе поискового запроса (MAR-105)
+      description: |
+        Использует префиксный индекс Elasticsearch (index_prefixes) и fuzzy-поиск,
+        чтобы понимать запрос с полуслова и исправлять опечатки.
+        Возвращает компактный список товаров и строковых подсказок запросов.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Введённый пользователем текст (от 1 символа; при пустом возвращает пустые списки).
+          schema:
+            type: string
+            maxLength: 100
+        - name: size
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10
+            default: 5
+      responses:
+        '200':
+          description: Компактные подсказки для автодополнения.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductSuggestResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/catalog/products/{id}:
+    get:
+      tags: [Products]
+      operationId: getCatalogProduct
+      summary: Получить карточку товара
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      responses:
+        '200':
+          description: Карточка товара (включая слайдер media, рейтинг и флаг isFavorite).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/seller/products:
+    get:
+      tags: [Managed products]
+      operationId: listSellerProducts
+      summary: Список товаров продавца
+      description: |
+        Возвращает собственные товары продавца, включая favoritesCount (MAR-106),
+        ratingAvg/reviewsCount и сортировку по рейтингу (MAR-100), а также статус
+        и последний комментарий модерации (MAR-101) / причину блокировки (MAR-102).
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+        - name: f[status]
+          in: query
+          description: Список статусов через запятую (OR).
+          schema:
+            type: string
+            example: PENDING_MODERATION,REJECTED,ACTIVE
+        - name: f[categoryId]
+          in: query
+          schema:
+            type: string
+        - name: f[category]
+          in: query
+          schema:
+            type: string
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum:
+              - createdAt,desc
+              - createdAt,asc
+              - rating,desc
+              - rating,asc
+              - favoritesCount,desc
+      responses:
+        '200':
+          description: Страница товаров продавца.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedProductPageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Managed products]
+      operationId: createSellerProduct
+      summary: Создать товар (отправляется в PENDING_MODERATION — MAR-101)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SaveProductRequest'
+      responses:
+        '201':
+          description: Созданный товар.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedProductResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /api/v1/admin/products:
+    get:
+      tags: [Managed products]
+      operationId: listAdminProducts
+      summary: Список всех товаров для админ-панели
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+        - name: f[status]
+          in: query
+          schema:
+            type: string
+        - name: f[categoryId]
+          in: query
+          schema:
+            type: string
+        - name: f[category]
+          in: query
+          schema:
+            type: string
+        - name: f[sellerId]
+          in: query
+          schema:
+            type: string
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum:
+              - createdAt,desc
+              - createdAt,asc
+              - rating,desc
+              - rating,asc
+              - favoritesCount,desc
+      responses:
+        '200':
+          description: Страница товаров.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedProductPageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Managed products]
+      operationId: createAdminProduct
+      summary: Создать товар от имени продавца (ROLE_ADMIN)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SaveProductRequest'
+      responses:
+        '201':
+          description: Созданный товар.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedProductResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /api/v1/admin/products/{id}:
+    get:
+      tags: [Managed products]
+      operationId: getAdminProduct
+      summary: Получить карточку товара в админ-панели
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      responses:
+        '200':
+          description: Товар.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedProductResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Managed products]
+      operationId: updateAdminProduct
+      summary: Обновить товар (ROLE_ADMIN)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SaveProductRequest'
+      responses:
+        '200':
+          description: Обновлённый товар.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedProductResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Managed products]
+      operationId: deleteAdminProduct
+      summary: Удалить товар (или архивировать с 409 при наличии заказов)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      responses:
+        '204':
+          description: Товар удалён.
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/seller/products/{id}/status:
+    patch:
+      tags: [Managed products]
+      operationId: updateSellerProductStatus
+      summary: Переключить статус товара между ACTIVE и HIDDEN
+      description: Не позволяет снять BLOCKED или REJECTED (только через админа / повторную модерацию).
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ToggleProductStatusRequest'
+      responses:
+        '200':
+          description: Обновлённый товар.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedProductResponse'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/admin/products/{id}/status:
+    patch:
+      tags: [Managed products]
+      operationId: updateAdminProductStatus
+      summary: Переключить статус товара между ACTIVE и HIDDEN (ROLE_ADMIN)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ToggleProductStatusRequest'
+      responses:
+        '200':
+          description: Обновлённый товар.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedProductResponse'
+
+  /api/v1/seller/products/{id}/stock:
+    patch:
+      tags: [Managed products]
+      operationId: updateSellerProductStock
+      summary: Обновить остаток товара (точное значение или дельта)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateStockRequest'
+      responses:
+        '200':
+          description: Обновлённый товар.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedProductResponse'
+
+  /api/v1/admin/products/{id}/stock:
+    patch:
+      tags: [Managed products]
+      operationId: updateAdminProductStock
+      summary: Обновить остаток товара (ROLE_ADMIN)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateStockRequest'
+      responses:
+        '200':
+          description: Обновлённый товар.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedProductResponse'
+
+  /api/v1/seller/products/{id}:
+    get:
+      tags: [Managed products]
+      operationId: getSellerProduct
+      summary: Получить свой товар со статистикой и статусом модерации
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      responses:
+        '200':
+          description: Карточка товара продавца.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedProductResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Managed products]
+      operationId: updateSellerProduct
+      summary: Обновить свой товар
+      description: |
+        Если товар был REJECTED, изменения сохраняются в той же карточке.
+        Для отправки правок модератору вызывается POST /api/v1/seller/products/{id}/submit-moderation
+        (или автоматически при повторном сохранении).
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SaveProductRequest'
+      responses:
+        '200':
+          description: Обновлённый товар.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedProductResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+    delete:
+      tags: [Managed products]
+      operationId: deleteSellerProduct
+      summary: Удалить товар (или архивировать с 409 при наличии заказов)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      responses:
+        '204':
+          description: Товар удалён.
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/seller/products/{id}/submit-moderation:
+    post:
+      tags: [Moderation]
+      operationId: resubmitProductForModeration
+      summary: Отправить исправленный товар на повторную модерацию (MAR-101)
+      description: |
+        Не создаёт новую заявку — переводит существующий ModerationCase товара
+        обратно в PENDING и добавляет событие RESUBMITTED с комментарием продавца.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModerationCommentRequest'
+      responses:
+        '200':
+          description: Обновлённая заявка модерации.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModerationCaseResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/admin/products/{id}/block:
+    post:
+      tags: [Managed products]
+      operationId: blockProduct
+      summary: Заблокировать товар с указанием причины (MAR-102)
+      description: Переводит товар в BLOCKED (продавец не может сам вернуть его в ACTIVE). Скрывается с витрины и поиска.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BlockProductRequest'
+      responses:
+        '200':
+          description: Товар заблокирован.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedProductResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/admin/products/{id}/unblock:
+    post:
+      tags: [Managed products]
+      operationId: unblockProduct
+      summary: Разблокировать товар (MAR-102)
+      description: Переводит BLOCKED товар в ACTIVE (если stock > 0) либо в HIDDEN (если stock == 0).
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      responses:
+        '200':
+          description: Товар разблокирован.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedProductResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/favorites:
+    get:
+      tags: [Favorites]
+      operationId: listFavorites
+      summary: Список избранных товаров текущего пользователя (MAR-106)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+      responses:
+        '200':
+          description: Страница избранных товаров.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductPageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/favorites/ids:
+    get:
+      tags: [Favorites]
+      operationId: listFavoriteIds
+      summary: Список UUID всех избранных товаров (для подсветки сердечек)
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Массив productId.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FavoriteIdsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/favorites/{id}:
+    put:
+      tags: [Favorites]
+      operationId: addFavorite
+      summary: Добавить товар в избранное (идемпотентно)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      responses:
+        '204':
+          description: Товар в избранном.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Favorites]
+      operationId: removeFavorite
+      summary: Удалить товар из избранного (идемпотентно)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      responses:
+        '204':
+          description: Товар удалён из избранного.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/catalog/products/{id}/reviews:
+    get:
+      tags: [Reviews]
+      operationId: listProductReviews
+      summary: Список отзывов к товару (MAR-100)
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [createdAt,desc, createdAt,asc, rating,desc, rating,asc]
+            default: createdAt,desc
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+      responses:
+        '200':
+          description: Страница отзывов с распределением оценок.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewPageResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Reviews]
+      operationId: createProductReview
+      summary: Оставить отзыв к товару (MAR-100 max)
+      description: |
+        Поддерживает рейтинг 1..5, ограниченный Markdown-текст и вложения (до 2 изображений
+        и не более 1 короткого видео, загруженных через Media Service с purpose=REVIEW).
+        Если у пользователя активное ограничение REVIEWS в Auth Service — возвращается 403
+        с причиной запрета (ReviewForbiddenProblem).
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ProductIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SaveReviewRequest'
+      responses:
+        '201':
+          description: Отзыв создан.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Пользователю запрещено оставлять отзывы.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ReviewForbiddenProblem'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Пользователь уже оставлял отзыв к этому товару.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /api/v1/reviews/{reviewId}:
+    patch:
+      tags: [Reviews]
+      operationId: updateReview
+      summary: Изменить собственный отзыв
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ReviewIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SaveReviewRequest'
+      responses:
+        '200':
+          description: Обновлённый отзыв.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Reviews]
+      operationId: deleteReview
+      summary: Удалить свой отзыв (или любой — для ADMIN)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ReviewIdPath'
+      responses:
+        '204':
+          description: Отзыв удалён.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/admin/reviews:
+    get:
+      tags: [Reviews]
+      operationId: listAdminReviews
+      summary: Список отзывов для админ-панели (MAR-100)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ReviewStatus'
+        - name: productId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: authorId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+      responses:
+        '200':
+          description: Страница отзывов.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminReviewPageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/admin/reviews/{reviewId}/status:
+    patch:
+      tags: [Reviews]
+      operationId: updateReviewStatus
+      summary: Скрыть, восстановить или удалить отзыв (MAR-100, ROLE_ADMIN)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ReviewIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateReviewStatusRequest'
+      responses:
+        '200':
+          description: Обновлённый отзыв.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/admin/moderation:
+    get:
+      tags: [Moderation]
+      operationId: listModerationCases
+      summary: Очередь контента на модерации (MAR-101)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: entityType
+          in: query
+          schema:
+            $ref: '#/components/schemas/ModeratedEntityType'
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ModerationCaseStatus'
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+      responses:
+        '200':
+          description: Страница заявок модерации.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModerationCasePageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/admin/moderation/{caseId}:
+    get:
+      tags: [Moderation]
+      operationId: getAdminModerationCase
+      summary: Карточка заявки модерации с историей замечаний и правок
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CaseIdPath'
+      responses:
+        '200':
+          description: Полный тред модерации.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModerationCaseDetailResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/seller/moderation/{caseId}:
+    get:
+      tags: [Moderation]
+      operationId: getSellerModerationCase
+      summary: Просмотр замечаний модератора продавцом (по своему товару)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CaseIdPath'
+      responses:
+        '200':
+          description: История замечаний и правок по товару.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModerationCaseDetailResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/admin/moderation/{caseId}/comment:
+    post:
+      tags: [Moderation]
+      operationId: addModerationComment
+      summary: Добавить комментарий в тред модерации без смены статуса (MAR-101)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CaseIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RejectModerationRequest'
+      responses:
+        '200':
+          description: Обновлённая заявка модерации.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModerationCaseDetailResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/admin/moderation/{caseId}/approve:
+    post:
+      tags: [Moderation]
+      operationId: approveModerationCase
+      summary: Одобрить заявку модерации (MAR-101)
+      description: Переводит товар в ACTIVE (если stock > 0; иначе HIDDEN) либо отзыв в VISIBLE.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CaseIdPath'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModerationCommentRequest'
+      responses:
+        '200':
+          description: Обновлённая заявка модерации.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModerationCaseDetailResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/admin/moderation/{caseId}/reject:
+    post:
+      tags: [Moderation]
+      operationId: rejectModerationCase
+      summary: Отклонить заявку модерации с обязательным комментарием (MAR-101)
+      description: Переводит товар в REJECTED (или отзыв в HIDDEN). Продавец видит замечания в этом же треде.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CaseIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RejectModerationRequest'
+      responses:
+        '200':
+          description: Обновлённая заявка модерации.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModerationCaseDetailResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /api/v1/reports:
+    post:
+      tags: [Reports]
+      operationId: createReport
+      summary: Отправить жалобу на товар или отзыв (MAR-102)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateReportRequest'
+      responses:
+        '201':
+          description: Жалоба принята.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /api/v1/admin/reports:
+    get:
+      tags: [Reports]
+      operationId: listAdminReports
+      summary: Очередь жалоб для админ-панели (MAR-102)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ReportStatus'
+        - name: entityType
+          in: query
+          schema:
+            $ref: '#/components/schemas/ModeratedEntityType'
+        - name: entityId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/SizeQuery'
+      responses:
+        '200':
+          description: Страница жалоб.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportPageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/admin/reports/{reportId}:
+    get:
+      tags: [Reports]
+      operationId: getAdminReport
+      summary: Детали жалобы для админ-панели (MAR-102)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Карточка жалобы.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/admin/reports/{reportId}/resolve:
+    post:
+      tags: [Reports]
+      operationId: resolveReport
+      summary: Обработать жалобу (MAR-102)
+      description: |
+        Позволяет админу отклонить жалобу (DISMISS) либо применить действие
+        к товару/отзыву (HIDE_ENTITY, BLOCK_ENTITY, DELETE_ENTITY) и при необходимости
+        забанить автора (LOGIN или REVIEWS через Auth Service).
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveReportRequest'
+      responses:
+        '200':
+          description: Результат обработки жалобы.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    ProductIdPath:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ReviewIdPath:
+      name: reviewId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    CaseIdPath:
+      name: caseId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    PageQuery:
+      name: page
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    SizeQuery:
+      name: size
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+  schemas:
+    ProductStatus:
+      type: string
+      enum: [PENDING_MODERATION, ACTIVE, HIDDEN, REJECTED, BLOCKED, ARCHIVED]
+    MediaKind:
+      type: string
+      enum: [IMAGE, VIDEO]
+    MediaVariants:
+      type: object
+      additionalProperties: false
+      properties:
+        thumb:
+          type: [string, 'null']
+          format: uri
+        card:
+          type: [string, 'null']
+          format: uri
+        full:
+          type: [string, 'null']
+          format: uri
+        poster:
+          type: [string, 'null']
+          format: uri
+        original:
+          type: [string, 'null']
+          format: uri
+    ProductMediaItem:
+      type: object
+      additionalProperties: false
+      required: [mediaId, sortOrder, kind, contentType]
+      properties:
+        mediaId:
+          type: string
+          format: uuid
+        sortOrder:
+          type: integer
+          minimum: 0
+        kind:
+          $ref: '#/components/schemas/MediaKind'
+        contentType:
+          type: string
+          example: image/webp
+        posterUrl:
+          type: [string, 'null']
+          format: uri
+        variants:
+          anyOf:
+            - $ref: '#/components/schemas/MediaVariants'
+            - type: 'null'
+    PublicSellerResponse:
+      type: object
+      required: [sellerId, companyName, description]
+      properties:
+        sellerId:
+          type: string
+          format: uuid
+        companyName:
+          type: string
+        description:
+          type: [string, 'null']
+    PublicSellerPageResponse:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PublicSellerResponse'
+        page:
+          type: integer
+        size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+    SellerOptionResponse:
+      type: object
+      required: [sellerId, companyName]
+      properties:
+        sellerId:
+          type: string
+          format: uuid
+        companyName:
+          type: string
+        email:
+          type: [string, 'null']
+    SellerOptionPageResponse:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SellerOptionResponse'
+        page:
+          type: integer
+        size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+    ToggleProductStatusRequest:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ACTIVE, HIDDEN]
+    UpdateStockRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        stock:
+          type: integer
+          minimum: 0
+        delta:
+          type: integer
+    CategoryResponse:
+      type: object
+      required: [id, name, slug, sortOrder, children]
+      properties:
+        id:
+          type: string
+          format: uuid
+        parentId:
+          type: [string, 'null']
+          format: uuid
+        name:
+          type: string
+        slug:
+          type: string
+        sortOrder:
+          type: integer
+        children:
+          type: array
+          items:
+            $ref: '#/components/schemas/CategoryResponse'
+    ProductResponse:
+      type: object
+      required:
+        - id
+        - title
+        - description
+        - price
+        - stock
+        - categoryId
+        - categoryName
+        - categorySlug
+        - media
+        - sellerId
+        - ratingAvg
+        - reviewsCount
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        description:
+          type: [string, 'null']
+        price:
+          type: integer
+          format: int64
+          minimum: 1
+        stock:
+          type: integer
+          minimum: 0
+        categoryId:
+          type: string
+          format: uuid
+        categoryName:
+          type: string
+        categorySlug:
+          type: string
+        media:
+          type: array
+          description: Элементы слайдера (изображения и короткие видео) в порядке показа (MAR-98 max).
+          items:
+            $ref: '#/components/schemas/ProductMediaItem'
+        sellerId:
+          type: string
+          format: uuid
+        companyName:
+          type: [string, 'null']
+        sellerDescription:
+          type: [string, 'null']
+        ratingAvg:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 5
+          description: Средняя оценка по видимым отзывам (0 если отзывов нет).
+        reviewsCount:
+          type: integer
+          minimum: 0
+        isFavorite:
+          type: boolean
+          default: false
+          description: true, если товар в избранном у текущего авторизованного пользователя.
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    ProductPageResponse:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProductResponse'
+        page:
+          type: integer
+        size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+    ProductSuggestItem:
+      type: object
+      required: [id, title, categorySlug, price]
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        categoryId:
+          type: string
+          format: uuid
+        categoryName:
+          type: string
+        categorySlug:
+          type: string
+        price:
+          type: integer
+          format: int64
+        thumbnailUrl:
+          type: [string, 'null']
+          format: uri
+    ProductSuggestResponse:
+      type: object
+      required: [queries, products]
+      properties:
+        queries:
+          type: array
+          description: Текстовые подсказки запросов (в т.ч. исправление опечаток).
+          items:
+            type: string
+        products:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProductSuggestItem'
+    SaveProductRequest:
+      type: object
+      required: [title, price, categoryId]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 255
+        description:
+          type: [string, 'null']
+        price:
+          type: integer
+          format: int64
+          minimum: 1
+        stock:
+          type: integer
+          minimum: 0
+          default: 0
+        categoryId:
+          type: string
+          format: uuid
+        mediaIds:
+          type: array
+          uniqueItems: true
+          description: Упорядоченный список UUID изображений и коротких видео (MAR-98).
+          items:
+            type: string
+            format: uuid
+        sellerId:
+          type: [string, 'null']
+          format: uuid
+          description: Только для создания товара администратором.
+    ManagedProductResponse:
+      allOf:
+        - $ref: '#/components/schemas/ProductResponse'
+        - type: object
+          required: [status, favoritesCount]
+          properties:
+            status:
+              $ref: '#/components/schemas/ProductStatus'
+            favoritesCount:
+              type: integer
+              minimum: 0
+              description: Сколько пользователей добавили товар в избранное (MAR-106).
+            moderationCaseId:
+              type: [string, 'null']
+              format: uuid
+            moderationComment:
+              type: [string, 'null']
+              description: Последний комментарий модератора (MAR-101).
+            blockedReason:
+              type: [string, 'null']
+              description: Причина блокировки администратором (MAR-102).
+    ManagedProductPageResponse:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ManagedProductResponse'
+        page:
+          type: integer
+        size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+    BlockProductRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    FavoriteIdsResponse:
+      type: object
+      required: [productIds]
+      properties:
+        productIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+    ReviewStatus:
+      type: string
+      enum: [VISIBLE, HIDDEN, DELETED]
+    SaveReviewRequest:
+      type: object
+      additionalProperties: false
+      required: [rating]
+      properties:
+        rating:
+          type: integer
+          minimum: 1
+          maximum: 5
+        bodyMarkdown:
+          type: [string, 'null']
+          maxLength: 4000
+          description: Текст отзыва с ограниченной markdown-разметкой (без сырого HTML).
+        mediaIds:
+          type: array
+          maxItems: 3
+          uniqueItems: true
+          description: Не более 2 изображений и не более 1 короткого видео (purpose=REVIEW).
+          items:
+            type: string
+            format: uuid
+    ReviewResponse:
+      type: object
+      required: [id, productId, authorId, rating, status, media, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        productId:
+          type: string
+          format: uuid
+        authorId:
+          type: string
+          format: uuid
+        authorName:
+          type: [string, 'null']
+        rating:
+          type: integer
+          minimum: 1
+          maximum: 5
+        bodyMarkdown:
+          type: [string, 'null']
+        media:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProductMediaItem'
+        status:
+          $ref: '#/components/schemas/ReviewStatus'
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    ReviewPageResponse:
+      type: object
+      required: [items, page, size, total, ratingAvg, ratingDistribution]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReviewResponse'
+        myReview:
+          anyOf:
+            - $ref: '#/components/schemas/ReviewResponse'
+            - type: 'null'
+          description: Отзыв текущего авторизованного пользователя на этот товар (если есть).
+        canReview:
+          type: boolean
+          default: true
+          description: false, если пользователь не авторизован или имеет активный запрет REVIEWS.
+        reviewRestrictionReason:
+          type: [string, 'null']
+          description: Причина запрета оставлять отзывы (MAR-100 max), если он активен.
+        page:
+          type: integer
+        size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+        ratingAvg:
+          type: number
+          format: double
+        ratingDistribution:
+          type: object
+          description: Количество отзывов по каждой оценке от '1' до '5'.
+          additionalProperties:
+            type: integer
+          example:
+            '1': 2
+            '2': 0
+            '3': 4
+            '4': 10
+            '5': 35
+    AdminReviewPageResponse:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReviewResponse'
+        page:
+          type: integer
+        size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+    UpdateReviewStatusRequest:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          $ref: '#/components/schemas/ReviewStatus'
+        reason:
+          type: [string, 'null']
+          maxLength: 500
+    ReviewForbiddenProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required: [reason]
+          properties:
+            type:
+              const: ReviewsRestricted
+            status:
+              const: 403
+            reason:
+              type: string
+            expiresAt:
+              type: [string, 'null']
+              format: date-time
+    ModeratedEntityType:
+      type: string
+      enum: [PRODUCT, REVIEW]
+    ModerationCaseStatus:
+      type: string
+      enum: [PENDING, CHANGES_REQUESTED, APPROVED, REJECTED]
+    ModerationEventType:
+      type: string
+      enum: [SUBMITTED, RESUBMITTED, COMMENT, APPROVED, REJECTED]
+    ModerationEvent:
+      type: object
+      required: [id, type, authorRole, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          $ref: '#/components/schemas/ModerationEventType'
+        authorId:
+          type: [string, 'null']
+          format: uuid
+        authorRole:
+          type: string
+          enum: [SELLER, ADMIN, SYSTEM]
+        comment:
+          type: [string, 'null']
+        createdAt:
+          type: string
+          format: date-time
+    ModerationCaseResponse:
+      type: object
+      required: [id, entityType, entityId, status, updatedAt, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        entityType:
+          $ref: '#/components/schemas/ModeratedEntityType'
+        entityId:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/ModerationCaseStatus'
+        lastComment:
+          type: [string, 'null']
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    ModerationCaseDetailResponse:
+      allOf:
+        - $ref: '#/components/schemas/ModerationCaseResponse'
+        - type: object
+          required: [events]
+          properties:
+            changedFields:
+              type: array
+              description: Имена полей, изменённых продавцом после последнего замечания модератора.
+              items:
+                type: string
+            entitySnapshot:
+              type: [object, 'null']
+              description: Актуальный снимок модерируемого товара или отзыва (для просмотра прямо в треде).
+              additionalProperties: true
+            previousSnapshot:
+              type: [object, 'null']
+              description: Снимок на момент прошлого отклонения (для подсветки исправлений в UI).
+              additionalProperties: true
+            events:
+              type: array
+              description: Хронологическая история замечаний модератора и повторных отправок продавцом.
+              items:
+                $ref: '#/components/schemas/ModerationEvent'
+    ModerationCasePageResponse:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModerationCaseResponse'
+        page:
+          type: integer
+        size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+    ModerationCommentRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        comment:
+          type: [string, 'null']
+          maxLength: 2000
+    RejectModerationRequest:
+      type: object
+      additionalProperties: false
+      required: [comment]
+      properties:
+        comment:
+          type: string
+          minLength: 1
+          maxLength: 2000
+    ReportStatus:
+      type: string
+      enum: [OPEN, RESOLVED, DISMISSED]
+    ReportReasonCategory:
+      type: string
+      enum: [SPAM, PROHIBITED_CONTENT, FRAUD, OFFENSIVE, OTHER]
+    ReportAction:
+      type: string
+      enum: [DISMISS, HIDE_ENTITY, BLOCK_ENTITY, DELETE_ENTITY]
+    CreateReportRequest:
+      type: object
+      additionalProperties: false
+      required: [entityType, entityId, reasonCategory]
+      properties:
+        entityType:
+          $ref: '#/components/schemas/ModeratedEntityType'
+        entityId:
+          type: string
+          format: uuid
+        reasonCategory:
+          $ref: '#/components/schemas/ReportReasonCategory'
+        comment:
+          type: [string, 'null']
+          maxLength: 1000
+    ReportResponse:
+      type: object
+      required: [id, entityType, entityId, reporterId, reasonCategory, status, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        entityType:
+          $ref: '#/components/schemas/ModeratedEntityType'
+        entityId:
+          type: string
+          format: uuid
+        targetTitle:
+          type: [string, 'null']
+          description: Название товара или краткий фрагмент отзыва для таблицы жалоб.
+        targetAuthorId:
+          type: [string, 'null']
+          format: uuid
+          description: ID продавца (для товара) или автора (для отзыва) — удобно для быстрого бана.
+        reporterId:
+          type: string
+          format: uuid
+        reasonCategory:
+          $ref: '#/components/schemas/ReportReasonCategory'
+        comment:
+          type: [string, 'null']
+        status:
+          $ref: '#/components/schemas/ReportStatus'
+        resolutionAction:
+          anyOf:
+            - $ref: '#/components/schemas/ReportAction'
+            - type: 'null'
+        resolutionComment:
+          type: [string, 'null']
+        resolvedBy:
+          type: [string, 'null']
+          format: uuid
+        resolvedAt:
+          type: [string, 'null']
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+    ReportPageResponse:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReportResponse'
+        page:
+          type: integer
+        size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+    ResolveReportRequest:
+      type: object
+      additionalProperties: false
+      required: [action, comment]
+      properties:
+        action:
+          $ref: '#/components/schemas/ReportAction'
+        comment:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        banAuthor:
+          type: boolean
+          default: false
+          description: Если true, одновременно накладывает ограничение в Auth Service.
+        banType:
+          type: string
+          enum: [LOGIN, REVIEWS]
+        banExpiresAt:
+          type: [string, 'null']
+          format: date-time
+    Problem:
+      type: object
+      required: [type, title, status, timestamp]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri-reference
+        timestamp:
+          type: string
+          format: date-time
+    ValidationProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required: [details]
+          properties:
+            type:
+              const: ValidationError
+            status:
+              const: 422
+            details:
+              type: object
+              minProperties: 1
+              additionalProperties:
+                type: string
+  responses:
+    BadRequest:
+      description: Некорректный JSON, UUID или параметры запроса.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthorized:
+      description: Требуется действующий access JWT.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: Недостаточно прав для выполнения операции.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Ресурс не найден или недоступен.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: Конфликт состояния ресурса.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ValidationFailed:
+      description: Ошибка валидации полей запроса.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ValidationProblem'
+    Unavailable:
+      description: Зависимость Catalog временно недоступна.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'

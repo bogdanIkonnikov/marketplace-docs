@@ -1,0 +1,510 @@
+openapi: 3.1.2
+info:
+  title: Т-Маркет — Media Service
+  version: 1.1.0
+  description: |
+    Контракт Media Service с учётом доработок спринта:
+    - MAR-98 (max): поддержка изображений и коротких видео, асинхронное сжатие/конвертация
+      видео (статус PROCESSING -> CONFIRMED | FAILED), генерация poster-кадра,
+      а также адаптивные варианты изображений через imgproxy (thumb / card / full)
+      для экономии трафика на мобильных сетях (3G) и качества на desktop.
+    - MAR-100 (max): загрузка вложений для отзывов (purpose: REVIEW) — покупателям
+      (ROLE_BUYER) разрешено загружать до 2 изображений и 1 короткого видео на отзыв.
+
+    Бинарная загрузка выполняется напрямую клиентом в MinIO по presigned PUT URL.
+    После PUT клиент вызывает /confirm. Для изображений confirm синхронно переводит
+    файл в CONFIRMED. Для видео confirm запускает асинхронную конвертацию (ffmpeg)
+    и возвращает PROCESSING (или сразу CONFIRMED, если конвертация не требуется).
+servers:
+  - url: /
+    description: API на текущем origin. Порт Media Service по умолчанию 8084.
+tags:
+  - name: Media
+    description: Загрузка и метаданные изображений и коротких видео
+  - name: Internal
+    description: Служебные межсервисные маршруты (X-Internal-Token)
+
+paths:
+  /api/v1/media/upload:
+    post:
+      tags: [Media]
+      operationId: initiateMediaUpload
+      summary: Получить presigned PUT URL на 15 минут
+      description: |
+        Поддерживаются:
+        - Изображения: image/jpeg, image/png, image/webp (до 10 MiB).
+        - Короткие видео: video/mp4, video/webm, video/quicktime (до 50 MiB, после конвертации — до 60 сек).
+        Для purpose=PRODUCT требуются роли SELLER или ADMIN.
+        Для purpose=REVIEW допускаются BUYER, SELLER и ADMIN.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UploadRequest'
+            examples:
+              productImage:
+                summary: Фото товара
+                value:
+                  fileName: sneakers.webp
+                  contentType: image/webp
+                  sizeBytes: 245760
+                  purpose: PRODUCT
+              productVideo:
+                summary: Короткое видео товара
+                value:
+                  fileName: review.mp4
+                  contentType: video/mp4
+                  sizeBytes: 12582912
+                  purpose: PRODUCT
+              reviewPhoto:
+                summary: Фото в отзыве покупателя
+                value:
+                  fileName: photo.jpg
+                  contentType: image/jpeg
+                  sizeBytes: 512000
+                  purpose: REVIEW
+      responses:
+        '200':
+          description: Создан PENDING файл и выдана временная ссылка загрузки.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          description: Превышен лимит размера (10 MiB для изображений, 50 MiB для видео).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '415':
+          description: Неподдерживаемый MIME-тип.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/media/{mediaId}/confirm:
+    post:
+      tags: [Media]
+      operationId: confirmMediaUpload
+      summary: Подтвердить загрузку объекта в MinIO
+      description: |
+        Проверяет размер и magic bytes файла в MinIO.
+        Для изображений возвращает статус CONFIRMED с imgproxy-вариантами URL.
+        Для видео ставит задачу на сжатие/конвертацию и генерацию постера; возвращает
+        статус PROCESSING (клиент опрашивает GET /api/v1/media/{mediaId} до CONFIRMED или FAILED).
+        Повторный вызов идемпотентен.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MediaIdPath'
+      responses:
+        '200':
+          description: Подтверждённое изображение или принятое в обработку видео.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfirmResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          description: Фактический размер объекта превышает лимит.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '415':
+          description: Сигнатура файла не соответствует заявленному MIME-типу.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/media/{mediaId}:
+    get:
+      tags: [Media]
+      operationId: getMedia
+      summary: Получить публичные метаданные медиафайла и адаптивные ссылки
+      parameters:
+        - $ref: '#/components/parameters/MediaIdPath'
+      responses:
+        '200':
+          description: Метаданные медиафайла (без автора и внутренних ключей хранилища).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      tags: [Media]
+      operationId: deleteMedia
+      summary: Удалить неиспользуемый медиафайл
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MediaIdPath'
+      responses:
+        '204':
+          description: Метаданные и объект удалены.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Файл используется товаром или отзывом.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/media/batch:
+    post:
+      tags: [Media]
+      operationId: getMediaBatch
+      summary: Получить метаданные нескольких медиафайлов одним запросом
+      description: Удобно для рендера слайдера товара или вложений отзывов без N+1 запросов.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MediaBatchRequest'
+      responses:
+        '200':
+          description: Найденные метаданные медиафайлов.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaBatchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /internal/media/lookup:
+    post:
+      tags: [Internal]
+      operationId: lookupInternalMedia
+      summary: Пакетная служебная проверка медиафайлов для Catalog Service
+      description: |
+        Соответствует существующему InternalMediaController. Защищено заголовком X-Internal-Token.
+        Расширено полями kind, purpose, durationSeconds, posterUrl и variants для слайдеров товаров и отзывов.
+      security:
+        - internalToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InternalMediaLookupRequest'
+      responses:
+        '200':
+          description: Найденные метаданные с владельцем для проверки прав привязки и обогащения ответа.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InternalMediaLookupResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    internalToken:
+      type: apiKey
+      in: header
+      name: X-Internal-Token
+  parameters:
+    MediaIdPath:
+      name: mediaId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+  schemas:
+    MediaKind:
+      type: string
+      enum: [IMAGE, VIDEO]
+    MediaPurpose:
+      type: string
+      enum: [PRODUCT, REVIEW]
+      default: PRODUCT
+      description: Назначение файла. Для REVIEW загрузка доступна и BUYER.
+    MediaStatus:
+      type: string
+      enum: [PENDING, PROCESSING, CONFIRMED, FAILED]
+      description: |
+        PENDING — выдан URL, загрузка ещё не подтверждена.
+        PROCESSING — видео загружено и проходит сжатие/конвертацию.
+        CONFIRMED — файл готов к показу.
+        FAILED — обработка видео завершилась ошибкой (см. failureReason).
+    MediaVariants:
+      type: object
+      additionalProperties: false
+      description: |
+        Адаптивные URL, генерируемые через imgproxy (для изображений) или ffmpeg-воркер (для видео).
+        Позволяют мобильным клиентам (3G) грузить лёгкие thumb/card вместо тяжёлого оригинала.
+      properties:
+        thumb:
+          type: [string, 'null']
+          format: uri
+          description: Превью (например, до 320px в WebP).
+        card:
+          type: [string, 'null']
+          format: uri
+          description: Оптимальный размер для карточек и мобильных сетей (например, до 720px в WebP).
+        full:
+          type: [string, 'null']
+          format: uri
+          description: Полный размер для desktop-слайдера (например, до 1600px в WebP).
+        poster:
+          type: [string, 'null']
+          format: uri
+          description: Стоп-кадр (обложка) для видео; null для изображений.
+        original:
+          type: [string, 'null']
+          format: uri
+          description: Ссылка на итоговый файл (или сжатый MP4 для видео).
+    UploadRequest:
+      type: object
+      additionalProperties: false
+      required: [fileName, contentType, sizeBytes]
+      properties:
+        fileName:
+          type: string
+          minLength: 1
+          maxLength: 255
+        contentType:
+          type: string
+          enum:
+            - image/jpeg
+            - image/png
+            - image/webp
+            - video/mp4
+            - video/webm
+            - video/quicktime
+        sizeBytes:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 52428800
+          description: Точный размер файла. До 10 MiB для изображений и до 50 MiB для видео.
+        purpose:
+          $ref: '#/components/schemas/MediaPurpose'
+    UploadResponse:
+      type: object
+      additionalProperties: false
+      required: [mediaId, kind, uploadUrl, expiresAt]
+      properties:
+        mediaId:
+          type: string
+          format: uuid
+        kind:
+          $ref: '#/components/schemas/MediaKind'
+        uploadUrl:
+          type: string
+          format: uri
+        expiresAt:
+          type: string
+          format: date-time
+    ConfirmResponse:
+      type: object
+      additionalProperties: false
+      required: [id, kind, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          $ref: '#/components/schemas/MediaKind'
+        status:
+          $ref: '#/components/schemas/MediaStatus'
+        publicUrl:
+          type: [string, 'null']
+          format: uri
+          description: Готовый URL при CONFIRMED; null пока PROCESSING.
+        posterUrl:
+          type: [string, 'null']
+          format: uri
+        variants:
+          anyOf:
+            - $ref: '#/components/schemas/MediaVariants'
+            - type: 'null'
+    MediaResponse:
+      type: object
+      additionalProperties: false
+      required: [id, kind, purpose, fileName, contentType, sizeBytes, publicUrl, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          $ref: '#/components/schemas/MediaKind'
+        purpose:
+          $ref: '#/components/schemas/MediaPurpose'
+        fileName:
+          type: string
+        contentType:
+          type: string
+        sizeBytes:
+          type: integer
+          format: int64
+        width:
+          type: [integer, 'null']
+        height:
+          type: [integer, 'null']
+        durationSeconds:
+          type: [number, 'null']
+          description: Длительность видео в секундах; null для изображений.
+        publicUrl:
+          type: [string, 'null']
+          format: uri
+          description: null до завершения обработки (статуса CONFIRMED).
+        posterUrl:
+          type: [string, 'null']
+          format: uri
+          description: Превью-обложка видео; null для изображений.
+        variants:
+          anyOf:
+            - $ref: '#/components/schemas/MediaVariants'
+            - type: 'null'
+        status:
+          $ref: '#/components/schemas/MediaStatus'
+        failureReason:
+          type: [string, 'null']
+          description: Текст ошибки, если status == FAILED.
+    InternalMediaLookupRequest:
+      type: object
+      additionalProperties: false
+      required: [ids]
+      properties:
+        ids:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            format: uuid
+    InternalMediaLookupResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/InternalMediaResponse'
+    InternalMediaResponse:
+      allOf:
+        - $ref: '#/components/schemas/MediaResponse'
+        - type: object
+          required: [ownerId]
+          properties:
+            ownerId:
+              type: string
+              format: uuid
+    MediaBatchRequest:
+      type: object
+      additionalProperties: false
+      required: [mediaIds]
+      properties:
+        mediaIds:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items:
+            type: string
+            format: uuid
+    MediaBatchResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MediaResponse'
+    Problem:
+      type: object
+      required: [type, title, status, timestamp]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri-reference
+        timestamp:
+          type: string
+          format: date-time
+  responses:
+    BadRequest:
+      description: Некорректный JSON, UUID или параметры файла.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthorized:
+      description: Требуется действующий access JWT.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: Недостаточно прав для операции.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Медиафайл не найден.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unavailable:
+      description: Зависимость Media (PostgreSQL / MinIO / imgproxy / транскодер) недоступна.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
