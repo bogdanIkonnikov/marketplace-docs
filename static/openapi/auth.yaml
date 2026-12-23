@@ -1,11 +1,9 @@
 openapi: 3.1.2
 info:
   title: Т-Маркет — Auth Service
-  version: 1.0.0
+  version: 1.1.0
   description: |
-    Целевой контракт MVP для разделов 2.1 и 2.2 REST-спецификации.
-    HTTP-слой Auth ещё предстоит реализовать. Состояние кода и открытые вопросы
-    описаны на странице «Контракт Auth Service» в документации проекта.
+    Контракт Auth Service (включая доработки спринта: MAR-99 max, MAR-100 max, MAR-102).
 
     Один аккаунт имеет одну роль. Публичная регистрация создаёт аккаунт BUYER
     или SELLER. Роль ADMIN назначается вне публичного API.
@@ -16,8 +14,14 @@ info:
 
     Refresh JWT хранится в HttpOnly-cookie refreshToken и действует 30 дней.
     Сервер проверяет подпись, срок и назначение токена и загружает аккаунт.
-    Refresh-сессии в БД отсутствуют. Выдача нового refresh JWT и очистка
-    cookie при выходе не отзывают уже выпущенные токены.
+
+    Доработки 1.1.0:
+    - MAR-99 (max): поле theme (LIGHT | DARK | SYSTEM) в профиле пользователя
+      для синхронизации темы оформления между устройствами.
+    - MAR-102: блокировка аккаунтов BUYER и SELLER (ограничение LOGIN) с причиной,
+      которая возвращается при попытке входа/refresh (HTTP 403).
+    - MAR-100 (max): запрет конкретным пользователям оставлять отзывы
+      (ограничение REVIEWS) с причиной, отображаемой пользователю.
 servers:
   - url: /
     description: API на текущем origin. Порт Auth Service по умолчанию 8081.
@@ -26,6 +30,10 @@ tags:
     description: Регистрация и управление сессией
   - name: Users
     description: Собственный профиль аккаунта
+  - name: Admin
+    description: Управление пользователями, банами и ограничениями (ROLE_ADMIN)
+  - name: Internal
+    description: Служебные межсервисные маршруты (X-Internal-Token)
 
 paths:
   /api/v1/auth/register/buyer:
@@ -163,6 +171,8 @@ paths:
                 detail: Неверный email или пароль
                 instance: /api/v1/auth/login
                 timestamp: '2026-11-11T12:00:00Z'
+        '403':
+          $ref: '#/components/responses/AccountBanned'
         '422':
           $ref: '#/components/responses/FieldValidation'
 
@@ -202,6 +212,8 @@ paths:
                 detail: Сессия недействительна или истекла
                 instance: /api/v1/auth/refresh
                 timestamp: '2026-11-11T12:00:00Z'
+        '403':
+          $ref: '#/components/responses/AccountBanned'
 
   /api/v1/auth/logout:
     post:
@@ -240,9 +252,9 @@ paths:
       operationId: updateCurrentUser
       summary: Обновить собственный профиль
       description: |
-        BUYER может изменить fullName и phone. SELLER может изменить companyName
-        и description. ADMIN не имеет редактируемых полей. ИНН, email, роль,
-        идентификатор, служебные даты и баланс через этот маршрут не меняются.
+        BUYER может изменить fullName, phone и theme. SELLER может изменить companyName,
+        description и theme. ADMIN может изменить theme. ИНН, email, роль,
+        идентификатор, служебные даты, статус бана и баланс через этот маршрут не меняются.
         Пропущенные поля сохраняются, пустой объект оставляет профиль без изменений.
         null или пробельная строка очищают fullName, phone и description.
         companyName должно остаться непустым.
@@ -264,6 +276,10 @@ paths:
                 summary: Изменить описание магазина
                 value:
                   description: Товары для дома и сада
+              theme:
+                summary: Включить тёмную тему (MAR-99)
+                value:
+                  theme: DARK
       responses:
         '200':
           $ref: '#/components/responses/CurrentProfile'
@@ -286,6 +302,174 @@ paths:
                 instance: /api/v1/users/me
                 timestamp: '2026-11-11T12:00:00Z'
 
+  /api/v1/admin/users:
+    get:
+      tags: [Admin]
+      operationId: listAdminUsers
+      summary: Список и поиск аккаунтов для админ-панели (MAR-102)
+      description: Доступно только ROLE_ADMIN. Позволяет искать покупателей и продавцов и фильтровать по статусу бана.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: q
+          in: query
+          description: Подстрока email, имени или названия компании
+          schema:
+            type: string
+        - name: role
+          in: query
+          schema:
+            type: string
+            enum: [BUYER, SELLER, ADMIN]
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/AccountStatus'
+        - name: page
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: size
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: Страница аккаунтов.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminUserPageResponse'
+        '401':
+          $ref: '#/components/responses/AccessUnauthorized'
+        '403':
+          $ref: '#/components/responses/AdminForbidden'
+
+  /api/v1/admin/users/{userId}:
+    get:
+      tags: [Admin]
+      operationId: getAdminUser
+      summary: Получить карточку пользователя и его активные ограничения
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserIdPath'
+      responses:
+        '200':
+          description: Профиль и список ограничений.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        '401':
+          $ref: '#/components/responses/AccessUnauthorized'
+        '403':
+          $ref: '#/components/responses/AdminForbidden'
+        '404':
+          $ref: '#/components/responses/UserNotFound'
+
+  /api/v1/admin/users/{userId}/restrictions:
+    post:
+      tags: [Admin]
+      operationId: applyUserRestriction
+      summary: Забанить пользователя или запретить оставлять отзывы (MAR-102, MAR-100)
+      description: |
+        Накладывает ограничение LOGIN (полный бан аккаунта) или REVIEWS
+        (запрет оставлять/редактировать отзывы). Повторная установка того же типа
+        обновляет причину и срок действия.
+        При LOGIN-бане продавца Catalog получает событие/статус и скрывает его товары с витрины.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApplyRestrictionRequest'
+            examples:
+              banAccount:
+                summary: Бан аккаунта за нарушение правил
+                value:
+                  type: LOGIN
+                  reason: Плохое поведение на сайте
+                  expiresAt: null
+              banReviews:
+                summary: Запрет оставлять отзывы
+                value:
+                  type: REVIEWS
+                  reason: Спам и оскорбления в отзывах
+                  expiresAt: '2027-01-23T12:00:00Z'
+      responses:
+        '200':
+          description: Ограничение применено.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserRestriction'
+        '400':
+          $ref: '#/components/responses/MalformedJson'
+        '401':
+          $ref: '#/components/responses/AccessUnauthorized'
+        '403':
+          $ref: '#/components/responses/AdminForbidden'
+        '404':
+          $ref: '#/components/responses/UserNotFound'
+        '422':
+          $ref: '#/components/responses/FieldValidation'
+
+  /api/v1/admin/users/{userId}/restrictions/{type}:
+    delete:
+      tags: [Admin]
+      operationId: removeUserRestriction
+      summary: Снять ограничение с пользователя (разбан)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserIdPath'
+        - name: type
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/UserRestrictionType'
+      responses:
+        '204':
+          description: Ограничение снято (идемпотентно).
+        '401':
+          $ref: '#/components/responses/AccessUnauthorized'
+        '403':
+          $ref: '#/components/responses/AdminForbidden'
+        '404':
+          $ref: '#/components/responses/UserNotFound'
+
+  /internal/users/{userId}/restrictions:
+    get:
+      tags: [Internal]
+      operationId: getInternalUserRestrictions
+      summary: Проверить активные ограничения пользователя (для Catalog Service)
+      description: Защищено заголовком X-Internal-Token.
+      security:
+        - internalToken: []
+      parameters:
+        - $ref: '#/components/parameters/UserIdPath'
+      responses:
+        '200':
+          description: Актуальный статус и активные ограничения пользователя.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InternalUserRestrictionsResponse'
+        '403':
+          description: Неверный или отсутствующий X-Internal-Token.
+        '404':
+          $ref: '#/components/responses/UserNotFound'
+
 components:
   securitySchemes:
     bearerAuth:
@@ -301,6 +485,19 @@ components:
         Refresh JWT, который браузер автоматически передаёт в рамках области
         действия cookie. При запросах с другого origin учитывайте режим
         credentials и ограничения SameSite.
+    internalToken:
+      type: apiKey
+      in: header
+      name: X-Internal-Token
+      description: Общий секретный токен для межсервисных запросов.
+  parameters:
+    UserIdPath:
+      name: userId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
   headers:
     RefreshCookie:
       required: true
@@ -385,7 +582,96 @@ components:
       anyOf:
         - $ref: '#/components/schemas/BuyerProfilePatch'
         - $ref: '#/components/schemas/SellerProfilePatch'
+        - $ref: '#/components/schemas/AdminProfilePatch'
       description: Допустимые поля определяются ролью из access JWT.
+    ThemePreference:
+      type: string
+      enum: [LIGHT, DARK, SYSTEM]
+      default: SYSTEM
+      description: Предпочитаемая тема оформления (MAR-99).
+    AccountStatus:
+      type: string
+      enum: [ACTIVE, BANNED]
+      default: ACTIVE
+      description: Состояние доступа аккаунта (MAR-102).
+    UserRestrictionType:
+      type: string
+      enum: [LOGIN, REVIEWS]
+      description: |
+        LOGIN — полная блокировка входа и доступа к аккаунту (MAR-102).
+        REVIEWS — запрет оставлять и редактировать отзывы (MAR-100 max).
+    UserRestriction:
+      type: object
+      additionalProperties: false
+      required: [id, type, reason, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          $ref: '#/components/schemas/UserRestrictionType'
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Причина, которую видит пользователь.
+        expiresAt:
+          type: [string, 'null']
+          format: date-time
+          description: null означает бессрочное ограничение.
+        createdBy:
+          type: [string, 'null']
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+    ApplyRestrictionRequest:
+      type: object
+      additionalProperties: false
+      required: [type, reason]
+      properties:
+        type:
+          $ref: '#/components/schemas/UserRestrictionType'
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        expiresAt:
+          type: [string, 'null']
+          format: date-time
+          description: Если не указано или null — бессрочно.
+    AdminUserPageResponse:
+      type: object
+      additionalProperties: false
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/UserProfile'
+        page:
+          type: integer
+          minimum: 0
+        size:
+          type: integer
+          minimum: 1
+        total:
+          type: integer
+          minimum: 0
+    InternalUserRestrictionsResponse:
+      type: object
+      additionalProperties: false
+      required: [userId, status, restrictions]
+      properties:
+        userId:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/AccountStatus'
+        restrictions:
+          type: array
+          items:
+            $ref: '#/components/schemas/UserRestriction'
     BuyerProfilePatch:
       type: object
       additionalProperties: false
@@ -394,6 +680,8 @@ components:
           $ref: '#/components/schemas/OptionalText'
         phone:
           $ref: '#/components/schemas/OptionalText'
+        theme:
+          $ref: '#/components/schemas/ThemePreference'
     SellerProfilePatch:
       type: object
       additionalProperties: false
@@ -402,6 +690,14 @@ components:
           $ref: '#/components/schemas/CompanyName'
         description:
           $ref: '#/components/schemas/OptionalText'
+        theme:
+          $ref: '#/components/schemas/ThemePreference'
+    AdminProfilePatch:
+      type: object
+      additionalProperties: false
+      properties:
+        theme:
+          $ref: '#/components/schemas/ThemePreference'
     AccessToken:
       type: string
       minLength: 1
@@ -456,6 +752,15 @@ components:
         department:
           $ref: '#/components/schemas/OptionalText'
           description: Подразделение администратора.
+        theme:
+          $ref: '#/components/schemas/ThemePreference'
+        status:
+          $ref: '#/components/schemas/AccountStatus'
+        restrictions:
+          type: array
+          description: Активные ограничения аккаунта (например, запрет отзывов).
+          items:
+            $ref: '#/components/schemas/UserRestriction'
         createdAt:
           type: string
           format: date-time
@@ -538,6 +843,25 @@ components:
               additionalProperties:
                 type: string
               description: Первое сообщение для каждого поля запроса. Вложенные пути разделяются точкой.
+    AccountBannedProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required: [reason]
+          properties:
+            type:
+              const: AccountBanned
+            status:
+              const: 403
+            reason:
+              type: string
+              description: Причина блокировки, указанная администратором.
+            bannedAt:
+              type: string
+              format: date-time
+            expiresAt:
+              type: [string, 'null']
+              format: date-time
   responses:
     MalformedJson:
       description: Тело запроса отсутствует или содержит синтаксически некорректный JSON.
@@ -607,6 +931,46 @@ components:
               $ref: '#/components/examples/SellerProfile'
             admin:
               $ref: '#/components/examples/AdminProfile'
+    AccountBanned:
+      description: Аккаунт заблокирован администратором (MAR-102).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/AccountBannedProblem'
+          example:
+            type: AccountBanned
+            title: Forbidden
+            status: 403
+            detail: 'Аккаунт заблокирован по причине: "Плохое поведение на сайте"'
+            reason: Плохое поведение на сайте
+            bannedAt: '2026-12-23T10:00:00Z'
+            expiresAt: null
+            instance: /api/v1/auth/login
+            timestamp: '2026-12-23T12:00:00Z'
+    AdminForbidden:
+      description: Требуется роль ADMIN.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Forbidden
+            status: 403
+            detail: Недостаточно прав для выполнения операции
+            timestamp: '2026-12-23T12:00:00Z'
+    UserNotFound:
+      description: Пользователь не найден.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Not Found
+            status: 404
+            detail: Аккаунт не найден
+            timestamp: '2026-12-23T12:00:00Z'
   examples:
     BuyerSession:
       value:

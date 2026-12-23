@@ -90,6 +90,8 @@ Auth ведёт учётные записи и сессию. Сервис рег
 |---|---|---|---|---|---|
 | `GET` | `/users/me` | Авторизован | Получение информации о текущем аккаунте (email, роль, а также реквизиты покупателя/продавца). | US-1.3, US-1.4 | `200 OK`, `401 Unauthorized` |
 | `PATCH` | `/users/me` | Авторизован | Покупатель меняет `fullName` и `phone`. Продавец меняет `companyName` и `description`. | US-1.4 | `200`, `400`, `401`, `422` |
+| `GET` | `/sellers` | Гость / Все | Поиск публичных магазинов продавцов по подстроке `companyName` (`q`, `page`, `size`) без раскрытия `email`. | MAR-104 | `200 OK`, `400 Bad Request` |
+| `GET` | `/sellers/{sellerId}/shop` | Гость / Все | Получение публичных данных магазина продавца (`sellerId`, `companyName`, `description`). | US-2.1, MAR-104 | `200 OK`, `400 Bad Request`, `404 Not Found` |
 
 ---
 
@@ -134,32 +136,39 @@ Catalog ведёт витрину и ассортимент. Публично о
 - Витрина работает без JWT. Методы кабинета читают роль и `sub` из токена Auth. `seller_id` товара — это идентификатор аккаунта продавца.
 - Карточка ссылается на изображения Media по идентификатору. Catalog проверяет, что вызывающий вправе прикрепить эти файлы.
 - Перед физическим удалением спрашивает Commerce: `GET /internal/orders/has-product/{productId}`. Если товар уже был в заказах, строка не удаляется и товар переходит в `ARCHIVED`.
-- Для чекаута отдаёт Commerce сверку цен и статусов: `POST /internal/products/validate-batch`.
+- Для чекаута и корзины отдаёт Commerce сверку цен, статусов и остатков (`POST /internal/products/validate-batch`), а также атомарно резервирует/возвращает остаток (`POST /internal/products/reserve-stock`, `POST /internal/products/release-stock`).
 
 ### 4.1. Публичная витрина (неавторизованная зона)
 | Метод | Путь | Доступ | Описание | US / Риск | Коды ответов |
 |---|---|---|---|---|---|
 | `GET` | `/catalog/categories` | Гость / Все | Получение списка и дерева активных категорий (`is_active = true`) для табов витрины из Figma. Поддерживает плоский список или иерархическую структуру. Отсортировано по `sort_order ASC, name ASC`. <br />**Параметры:** `tree=true|false` (по умолчанию `true`), `parentId=uuid` (фильтр по подкатегориям конкретного родителя). | US-2.1 | `200 OK` |
 | `GET` | `/catalog/products` | Гость / Все | Поиск и каталог товаров только в статусе `ACTIVE` и активной ветке категорий через Elasticsearch (`russian` analyzer + `fuzziness: AUTO`), с добором карточек из PostgreSQL. <br />**Параметры:** `q`, `f[category]=slug`, `f[categoryId]=uuid`, `f[price]=min,max`, `f[sellerId]=uuid` (а также отрицания `f[field]!=`), `sort=price,asc|createdAt,desc`, `page`, `size`. Фильтр по категории поддерживает множественный выбор (например, `f[category]=electronics,books`). | US-2.1, US-2.2, CT-01, CT-02 | `200 OK`, `400 Bad Request` |
-| `GET` | `/catalog/products/{id}` | Гость / Все | Просмотр детальной карточки активного товара (название, категория, описание, цена, фото, данные магазина продавца). | US-2.1 | `200 OK`, `404 Not Found` (если товар скрыт, архивный или удалён) |
+| `GET` | `/catalog/products/{id}` | Гость / Все | Просмотр детальной карточки активного товара (название, категория, описание, цена, остаток `stock`, фото, данные магазина продавца). | US-2.1, MAR-108 | `200 OK`, `404 Not Found` (если товар скрыт, архивный или удалён) |
+| `GET` | `/catalog/sellers` | Гость / Все | Публичный поиск/список продавцов по названию магазина (`q`, `page`, `size`) без раскрытия `email` для фильтрации витрины и перехода на страницу продавца. | MAR-104 | `200 OK`, `400 Bad Request`, `503 Service Unavailable` |
+| `GET` | `/catalog/sellers/{sellerId}` | Гость / Все | Публичные данные магазина продавца (`sellerId`, `companyName`, `description`). | MAR-104 | `200 OK`, `400 Bad Request`, `404 Not Found`, `503 Service Unavailable` |
+| `GET` | `/catalog/sellers/{sellerId}/products` | Гость / Все | Витрина товаров конкретного продавца (`ACTIVE`, активные категории) с поиском `q`, фильтрами `f[category]`, `f[categoryId]`, `f[price]`, отрицаниями, сортировкой и пагинацией. | MAR-104 | `200 OK`, `400 Bad Request`, `404 Not Found`, `503 Service Unavailable` |
 
 ### 4.2. Управление товарами (Продавец и Админ)
 | Метод | Путь | Доступ | Описание | US / Риск | Коды ответов |
 |---|---|---|---|---|---|
-| `GET` | `/seller/products` | Продавец | Просмотр товаров собственного магазина (`seller_id = current_user.id`) во всех статусах (`ACTIVE`, `HIDDEN`, `ARCHIVED`). Поддерживает фильтр `f[category]=...`, `f[categoryId]=...`. | US-3.2, CT-03 | `200 OK`, `403 Forbidden` |
-| `POST` | `/seller/products` | Продавец | Создание товара (`title`, `categoryId`, `price > 0`, `description`, `imageIds`). Привязывается к `current_user.id`. Начальный статус: `ACTIVE`. | US-3.3, CT-05, R-10 | `201 Created`, `400 Bad Request`, `403 Forbidden`, `422 Unprocessable Entity` |
-| `PUT` | `/seller/products/{id}` | Продавец | Полное обновление своего товара (включая `categoryId`). Попытка изменить чужой товар отклоняется. | US-3.3, CT-06 | `200 OK`, `400 Bad Request`, `403 Forbidden`, `404 Not Found` |
-| `PATCH` | `/seller/products/{id}/status` | Продавец | Скрытие или повторная публикация: `ACTIVE ↔ HIDDEN`. Перевод `ARCHIVED` в другие статусы запрещён. | US-3.4, CT-08, CT-11 | `200 OK`, `403 Forbidden`, `409 Conflict` |
+| `GET` | `/seller/products` | Продавец | Просмотр товаров собственного магазина (`seller_id = current_user.id`) во всех статусах (`ACTIVE`, `HIDDEN`, `ARCHIVED`). Поддерживает фильтр `f[category]=...`, `f[categoryId]=...`, `f[status]=...`. | US-3.2, CT-03 | `200 OK`, `403 Forbidden` |
+| `POST` | `/seller/products` | Продавец | Создание товара (`title`, `categoryId`, `price > 0`, `stock >= 0`, `description`, `imageIds`). При `stock > 0` создаётся `ACTIVE`, при `stock = 0` — `HIDDEN`. | US-3.3, MAR-108 | `201 Created`, `400 Bad Request`, `403 Forbidden`, `422 Unprocessable Entity` |
+| `PUT` | `/seller/products/{id}` | Продавец | Полное обновление своего товара (включая `categoryId`, `stock`). При `stock = 0` переводит товар в `HIDDEN`. Попытка изменить чужой товар отклоняется. | US-3.3, MAR-108 | `200 OK`, `400 Bad Request`, `403 Forbidden`, `404 Not Found` |
+| `PATCH` | `/seller/products/{id}/status` | Продавец | Скрытие или повторная публикация: `ACTIVE ↔ HIDDEN`. Публикация с `stock = 0` и перевод `ARCHIVED` запрещены (`409`). | US-3.4, MAR-108 | `200 OK`, `403 Forbidden`, `409 Conflict` |
+| `PATCH` | `/seller/products/{id}/stock` | Продавец | Быстрое обновление остатка (`{ stock }` или `{ delta }`). При достижении `stock = 0` товар становится `HIDDEN`; при пополнении с `0` до `> 0` скрытый товар возвращается в `ACTIVE`. | MAR-108 | `200 OK`, `400 Bad Request`, `403 Forbidden`, `404 Not Found`, `409 Conflict`, `422 Unprocessable Entity` |
 | `DELETE` | `/seller/products/{id}` | Продавец | Физическое удаление товара. Если товар встречался в заказах (проверяется через Commerce Service), возвращается `409 Conflict` и товар переводится в `ARCHIVED`. | US-3.4, CT-09, CT-10, R-04, R-07 | `204 No Content` (физически удалён), `409 Conflict` (переведён в `ARCHIVED`) |
 | `GET` | `/admin/products` | Админ | Просмотр товаров всех продавцов с фильтрами по статусам, категориям и мерчантам. | US-3.2, CT-03 | `200 OK`, `403 Forbidden` |
-| `POST` | `/admin/products` | Админ | Создание товара от имени любого продавца (в теле передаются `seller_id`, `categoryId`). | US-3.3, CT-05 | `201 Created`, `400 Bad Request`, `422 Unprocessable Entity` |
-| `PUT` | `/admin/products/{id}` | Админ | Редактирование любого товара в системе (включая `categoryId`). | US-3.3, CT-06 | `200 OK`, `400 Bad Request`, `404 Not Found` |
+| `POST` | `/admin/products` | Админ | Создание товара от имени любого продавца (`sellerId`, `categoryId`, `stock >= 0`). | US-3.3, MAR-108 | `201 Created`, `400 Bad Request`, `422 Unprocessable Entity` |
+| `PUT` | `/admin/products/{id}` | Админ | Редактирование любого товара в системе (включая `categoryId`, `stock`). | US-3.3, MAR-108 | `200 OK`, `400 Bad Request`, `404 Not Found` |
+| `PATCH` | `/admin/products/{id}/stock` | Админ | Установка или корректировка остатка (`{ stock }` / `{ delta }`) с автоматическим переключением видимости на границе `0`. | MAR-108 | `200 OK`, `400 Bad Request`, `404 Not Found`, `409 Conflict`, `422 Unprocessable Entity` |
 | `DELETE` | `/admin/products/{id}` | Админ | Удаление или архивирование любого товара. | US-3.4, CT-09 | `204 No Content`, `409 Conflict` |
 
 ### 4.3. Межсервисный API (Internal REST)
 | Метод | Путь | Вызывающий | Описание |
 |---|---|---|---|
-| `POST` | `/internal/products/validate-batch` | Commerce Service | Пакетная валидация товаров для корзины и чекаута. Принимает список `productIds`, возвращает актуальные цены, статусы, флаг `available`, `sellerId`, `companyName` и `imageMediaId`. |
+| `POST` | `/internal/products/validate-batch` | Commerce Service | Пакетная валидация товаров для корзины и чекаута. Принимает список `productIds`, возвращает актуальные цены, остаток `stock`, статусы, флаг `available`, `sellerId`, `companyName` и `imageMediaId`. |
+| `POST` | `/internal/products/reserve-stock` | Commerce Service | Атомарное (`FOR UPDATE`) списание остатков при оформлении заказа; при исчерпании остатка до `0` переводит товар в `HIDDEN`. При нехватке возвращает `409 Conflict`. |
+| `POST` | `/internal/products/release-stock` | Commerce Service | Компенсационный возврат остатков при отмене заказа (`ORDER_REFUND`) или сбое чекаута; скрытый с нулевым остатком товар возвращается в `ACTIVE`. |
 
 ---
 
@@ -201,14 +210,14 @@ Commerce ведёт покупку: корзину покупателя, бон�
 ### 5.3. Оформление заказа (Checkout)
 | Метод | Путь | Доступ | Описание | US / Риск | Коды ответов |
 |---|---|---|---|---|---|
-| `POST` | `/orders/checkout` | Покупатель | Оформление заказа из корзины. **Заголовок `Idempotency-Key` обязателен.** <br />Атомарная транзакция (`SELECT ... FOR UPDATE` кошелька): <br />1. Проверка доступности всех товаров; <br />2. Сверка опциональной `expectedTotalAmount` с актуальной суммой каталога (R-02); <br />3. Проверка баланса (`balance >= total`) и отказ при пустой корзине (R-08); <br />4. Сплит на N заказов по продавцам (US-5.3 AC 3); <br />5. Сохранение снимков названий, цен и `imageMediaIdSnapshot` в `OrderItem` (US-5.3 AC 5); <br />6. Списание бонусов, N записей `ORDER_PAYMENT` (по одной на заказ) в `bonus_transactions`, очистка корзины. | US-5.3, OR-01, R-01, R-02, R-03, R-08, PS-01...PS-09 | `201 Created` (заказы, итог, остаток, `transactions[]`), `400 Bad Request`, `409 Conflict` (изменились цены / скрыты товары), `422 Unprocessable Entity` (нехватка средств / пустая корзина) |
+| `POST` | `/orders/checkout` | Покупатель | Оформление заказа из корзины. **Заголовок `Idempotency-Key` обязателен.** <br />Атомарная транзакция (`SELECT ... FOR UPDATE` кошелька + резервирование остатка в Catalog): <br />1. Проверка доступности и достаточного остатка всех товаров (`stock >= quantity`); <br />2. Сверка опциональной `expectedTotalAmount` с актуальной суммой каталога (R-02); <br />3. Проверка баланса (`balance >= total`) и отказ при пустой корзине (R-08); <br />4. Резервирование остатков через `POST /internal/products/reserve-stock`; <br />5. Сплит на N заказов по продавцам, снимки позиций, списание бонусов, записи `ORDER_PAYMENT`, очистка корзины. | US-5.3, MAR-108 | `201 Created` (заказы, итог, остаток, `transactions[]`), `400 Bad Request`, `409 Conflict` (изменились цены / нехватка остатка / скрыты товары), `422 Unprocessable Entity` (нехватка средств / пустая корзина) |
 
 ### 5.4. Сопровождение и управление заказами
 | Метод | Путь | Доступ | Описание | US / Риск | Коды ответов |
 |---|---|---|---|---|---|
 | `GET` | `/orders` | Покупатель | Список своих заказов (`buyer_id = current_user.id`). Поиск по номеру заказа и названию товара, фильтр `f[status]`, пагинация, сортировка. | US-6.1, OR-02 | `200 OK`, `400 Bad Request` |
 | `GET` | `/orders/{id}` | Покупатель | Детальная информация по своему заказу со снимками цен и составом. | US-6.1 | `200 OK`, `403 Forbidden`, `404 Not Found` |
-| `POST` | `/orders/{id}/cancel` | Покупатель | Отмена своего заказа в статусах `PAID` или `IN_PROGRESS`. Атомарно переводит заказ в `CANCELLED`, начисляет возврат (`ORDER_REFUND`) на сумму этого заказа. Повторная отмена не удваивает возврат. | US-6.2, OR-05, R-06, PS-10...PS-15 | `200 OK`, `403 Forbidden`, `404 Not Found`, `409 Conflict` (если заказ уже `COMPLETED` или `CANCELLED`) |
+| `POST` | `/orders/{id}/cancel` | Покупатель | Отмена своего заказа в статусах `PAID` или `IN_PROGRESS`. Атомарно переводит заказ в `CANCELLED`, начисляет возврат (`ORDER_REFUND`) на сумму этого заказа и возвращает списанные остатки в Catalog (`POST /internal/products/release-stock`). Повторная отмена не удваивает возврат. | US-6.2, MAR-108 | `200 OK`, `403 Forbidden`, `404 Not Found`, `409 Conflict` (если заказ уже `COMPLETED` или `CANCELLED`) |
 | `GET` | `/seller/orders` | Продавец | Список заказов своего магазина (`seller_id = current_user.id`) с фильтрацией `f[status]`, сортировкой и пагинацией. | US-6.3, OR-03 | `200 OK`, `403 Forbidden` |
 | `GET` | `/seller/orders/stats` | Продавец | Статистика заказов магазина (`completedOrders`, `earnedAmount`, `activeOrders`). | US-6.3 | `200 OK`, `403 Forbidden` |
 | `GET` | `/seller/orders/{id}` | Продавец | Детальная карточка заказа своего магазина. | US-6.3, OR-03 | `200 OK`, `403 Forbidden`, `404 Not Found` |
