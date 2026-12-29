@@ -1,7 +1,8 @@
 # Спецификация REST API микросервисов — Мобильный маркетплейс
 
 **Проект:** Мобильный маркетплейс (Т-Образование, JDEPH-93)  
-**Архитектура:** 4 микросервиса (`Auth`, `Media`, `Catalog & Search`, `Commerce`) + PostgreSQL (Database-per-Service через логические схемы/базы) + MinIO (S3)  
+**Архитектура:** API Gateway (`gateway`, `:8080`) + 4 микросервиса (`Auth`, `Media`, `Catalog & Search`, `Commerce`) + PostgreSQL (Database-per-Service через логические схемы/базы) + Elasticsearch + MinIO (S3)  
+**Точка входа:** Все внешние запросы `/api/v1/**` проходят через **API Gateway** (единый CORS, `X-Request-Id`, маршрутизация в `gateway/resources/application.yml`). Внутренние маршруты `/internal/**` доступны только внутри Docker-сети.  
 **Формат обмена:** Только REST API (JSON). Взаимодействие через gRPC и GraphQL исключено требованиями ТЗ.  
 **Модель ролей:** Отдельные аккаунты для каждой роли (`BUYER`, `SELLER`, `ADMIN`). Одна учётная запись в таблице `users` имеет строго одну роль, определяемую полем `role`.
 

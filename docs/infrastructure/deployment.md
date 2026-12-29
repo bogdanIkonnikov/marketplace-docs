@@ -14,7 +14,7 @@ description: Как выпустить изменения из main, прове�
 ## Как коммит попадает в production
 
 1. **Проверки.** PR в main запускает CI. После push в main или ручного запуска Build на main workflow `build.yml` снова вызывает `ci.yml`. Backend проверяет обработку конфигурации и выполняет Gradle build с тестами на Java 21 и PostgreSQL 17. Frontend использует Node 22 и pnpm 10, проверяет типы и стиль, сборку, зависимости, синтаксис скрипта и Docker-сборку.
-2. **Публикация.** Buildx собирает `linux/amd64` и публикует в GitHub Container Registry (GHCR) через `GITHUB_TOKEN`. Backend собирает матрицу auth, catalog, media, minio, commerce. Frontend выпускает свой образ. У каждого есть теги `latest` и полный SHA коммита.
+2. **Публикация.** Buildx собирает `linux/amd64` и публикует в GitHub Container Registry (GHCR) через `GITHUB_TOKEN`. Backend собирает матрицу `auth`, `catalog`, `media`, `minio`, `commerce`, `gateway`. Frontend выпускает свой образ. У каждого есть теги `latest` и полный SHA коммита.
 3. **Выбор релиза.** `deploy-swarm.yml` реагирует на завершение Build в main через `workflow_run`. Job использует environment `production`, проверяет успех сборки и совпадение её SHA с текущей вершиной main. Сообщение `Build is no longer the main tip` означает, что нужно проверить более новый запуск. Повтор старого Deploy для отката не сработает.
 4. **Запуск на сервере.** GitHub Actions запускает скрипт из релизного коммита на виртуальной машине (ВМ). Оба репозитория используют общую блокировку с ожиданием до пяти минут. Порядок одновременных релизов не гарантирован.
 5. **Обновление.** ВМ скачивает образ по SHA. Скрипт фиксирует его точный идентификатор (digest) и после обновления сверяет образ в Docker Swarm с ожидаемым.
@@ -25,9 +25,9 @@ description: Как выпустить изменения из main, прове�
 
 [Скрипт конфигурации](https://github.com/feodrjob/marketplace-Backend-/blob/main/deploy/runtime_config.py) сверяет параметры базы данных и подготавливает окружение. Скрипт деплоя сравнивает контрольную сумму исходников и текущий образ каждого сервиса с результатом предыдущего выпуска. Если совпали оба значения, образ пропускается. Поэтому у сервисов могут быть разные SHA после успешного релиза.
 
-- В расчёт входят каталог модуля и общие файлы Gradle. Для commerce дополнительно учитывается `infra/commerce-stack.yml`, для MinIO берётся только `infra/minio/`. При изменении общих файлов вне этих путей проверьте список `inputs` в workflow.
+- В расчёт входят каталог модуля и общие файлы Gradle. Для commerce дополнительно учитывается `infra/commerce-stack.yml`, для gateway — `infra/gateway-stack.yml`, для MinIO берётся только `infra/minio/`. При изменении общих файлов вне этих путей проверьте список `inputs` в workflow.
 - Все нужные образы скачиваются до замены контейнеров. Если media и MinIO отсутствуют вместе, скрипт создаёт их из `infra/media-stack.yml`. Если отсутствует только один, деплой останавливается.
-- На каждом релизе отдельно применяется определение commerce. Затем по очереди обновляются изменившиеся auth, catalog, minio и media. Скрипт ждёт `healthy` до 48 проверок с интервалом 5 секунд и записывает результат по каждому сервису.
+- На каждом релизе отдельно применяются определения `commerce` и `gateway`. Затем по очереди обновляются изменившиеся `auth`, `catalog`, `minio` и `media`. Скрипт ждёт `healthy` до 48 проверок с интервалом 5 секунд и записывает результат по каждому сервису.
 - Даже при неизменных образах выполняется `sync` для управляемых переменных и правил Traefik. Затем `verify-routing` проверяет через локальный HTTPS маршруты cart, wallet, orders, favorites и favorites/ids. Без токена ожидается 401 с JSON-полем `detail`, равным `Access token required`. Другой 401 может вернуть резервный маршрут через auth.
 
 ### Что меняет frontend
@@ -36,18 +36,21 @@ description: Как выпустить изменения из main, прове�
 
 ## Куда идёт запрос
 
-Traefik перенаправляет HTTP на HTTPS, получает сертификаты Let's Encrypt и выбирает сервис по домену и пути запроса. Правила API имеют приоритет над общим правилом сайта. В первых четырёх строках таблицы пути указаны относительно `/api/v1/`.
+Traefik перенаправляет HTTP на HTTPS, получает сертификаты Let's Encrypt и направляет запросы к трём точкам входа:
+- `/api/` (`priority=150`) → **API Gateway** (`marketplace_gateway:8080`, модуль `gateway/` на Spring Cloud Gateway Server WebMVC);
+- остальные запросы к сайту → `frontend` (nginx раздаёт SPA, для клиентских маршрутов возвращает `index.html`);
+- отдельный домен `s3.<APP_DOMAIN>` → MinIO (прямая загрузка из браузера по подписанному URL).
 
-| Путь или назначение | Сервис |
+Дальше **API Gateway** маршрутизирует `/api/v1/...` по правилам из [`gateway/resources/application.yml`](https://github.com/feodrjob/marketplace-Backend-/blob/main/gateway/resources/application.yml), добавляет заголовок `X-Request-Id`, логирует запрос и единообразно обрабатывает CORS (заголовок `Origin` срезается перед проксированием, чтобы downstream-сервисы не дублировали CORS-заголовки). Неизвестные пути `/api/...` и любые `/internal/**` возвращают `404 application/problem+json`.
+
+| Префикс относительно `/api/v1/` | Целевой сервис (внутри `app-net`) |
 | --- | --- |
-| `auth`, `users` | `auth` |
-| `products`, `categories`, `catalog`, `seller/products`, `admin/products`, `admin/sellers`, `favorites` и его вложенные пути | `catalog` |
-| `media` | `media` |
-| `cart`, `wallet`, `orders`, `seller/orders`, `admin/orders`, `admin/wallets` | `commerce` |
-| Остальные запросы к сайту | `frontend` — nginx раздаёт SPA, для клиентских маршрутов возвращает index.html |
-| Отдельный домен S3 | MinIO принимает прямую загрузку из браузера по подписанному URL |
+| `auth`, `users`, `sellers`, `admin/users`, `admin/sellers` | `auth` (`:8081`) |
+| `catalog`, `products`, `categories`, `seller/products`, `seller/moderation`, `admin/products`, `admin/moderation`, `admin/reports`, `admin/reviews`, `favorites`, `reviews`, `reports` | `catalog` (`:8083`) |
+| `media` | `media` (`:8082`) |
+| `cart`, `wallet`, `orders`, `seller/orders`, `admin/orders`, `admin/wallets` | `commerce` (`:8084`) |
 
-**При добавлении API** проверьте, покрывает ли путь существующее правило. Если Traefik пропустит `/api/…` во frontend, [nginx](https://github.com/feodrjob/marketplace-frontend-/blob/main/nginx.conf.template) отправит его в auth через `BACKEND_URL`. Для нового префикса обновите [определения стека](https://github.com/feodrjob/marketplace-Backend-/tree/main/infra) и предусмотрите применение правила на уже работающем сервисе. Обычный Deploy не перечитывает весь `app-stack.yml`. Пример для favorites есть в `runtime_config.py`.
+**При добавлении нового API** добавьте префикс в `gateway/resources/application.yml` — менять Swarm-лейблы или `app-stack.yml` больше не требуется. Локальный Vite dev-сервер также проксирует весь `/api` через одно правило на `DEV_API_PROXY_TARGET` (по умолчанию `http://localhost:8080`, т.е. `gateway`).
 
 ## Сервисы и данные
 
@@ -78,11 +81,11 @@ domain=${APP_DOMAIN:?Укажите домен приложения}
 for url in "http://$domain/" "https://$domain/" \
   "https://$domain/api/v1/cart" "https://$domain/api/v1/favorites" \
   "https://s3.$domain/minio/health/live"; do
-  curl -sS --max-time 10 -o /dev/null -w '%{http_code} %{content_type} %{url_effective}\n' "$url"
+  curl -sS --max-time 10 -o /dev/null -w '%{http_code} %{content_type} req=%header{X-Request-Id} %{url_effective}\n' "$url"
 done
 ```
 
-Ожидайте перенаправление HTTP на HTTPS (301), страницу сайта (200), два ответа 401 для защищённых маршрутов и 200 от MinIO. Для 401 сверьте поле `detail` с проверкой backend выше. В браузере проверьте вход, открытие каталога и сценарий из PR под нужной ролью. Для изменений media загрузите изображение тестового товара и проверьте его отображение.
+Ожидайте перенаправление HTTP на HTTPS (301), страницу сайта (200), два ответа 401 для защищённых маршрутов (с заполненным `X-Request-Id` — подтверждение, что запрос прошёл через `gateway`) и 200 от MinIO. Для 401 сверьте поле `detail` с проверкой backend выше. В браузере проверьте вход, открытие каталога и сценарий из PR под нужной ролью. Для изменений media загрузите изображение тестового товара и проверьте его отображение.
 
 ### Проверка версии в Swarm
 
